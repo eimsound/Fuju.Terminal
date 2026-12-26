@@ -84,7 +84,7 @@ public sealed partial class TerminalSession
         _focused = focused;
         if (focused)
             SetUnread(false);
-        return CanWrite ? new(_engine.EncodeFocus(focused).ToArray()) : null;
+        return Writable ? new(_engine.EncodeFocus(focused).ToArray()) : null;
     }
 
     internal sealed class Attachment(TerminalSession owner, Action invalidate) : IDisposable

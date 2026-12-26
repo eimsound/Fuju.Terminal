@@ -149,6 +149,14 @@ public sealed partial class TerminalSession
         const int limit = 65536;
         var frame = Inspect(0);
         int row = frame.History + frame.Cursor.Y, col = frame.Cursor.X - 1;
+        // In pending-wrap state the terminal holds the cursor on the
+        // occupied final cell until the following printable character.
+        if (frame.Cursor.X == _size.Columns - 1)
+        {
+            ref readonly var last = ref frame.Rows[frame.Cursor.Y].Cells[^1];
+            if (last.Scalar != 0 || last.Width == EngineWidth.SpacerTail)
+                col++;
+        }
         if (col < 0)
         {
             row--;
@@ -163,6 +171,7 @@ public sealed partial class TerminalSession
         if (value.Length <= limit)
             return value;
         truncated = true;
-        return value[^limit..];
+        int first = value.Length - limit;
+        return value[(char.IsLowSurrogate(value[first]) ? first + 1 : first)..];
     }
 }

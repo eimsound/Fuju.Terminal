@@ -15,7 +15,7 @@ public sealed class TerminalSessionTests
     {
         var options = new TerminalSessionOptions { Columns = 8, Rows = 3 };
         await using var session = new TerminalSession(options);
-        byte[] log = "\e[1;38;2;1;2;3m界A\u0301\e[0m\r\nwrapped line\r\nthree\r\nfour"u8.ToArray();
+        byte[] log = "\e[1;38;2;1;2;3m界A\u0301\e[38;5;14;48;5;52;4;58;5;23mZ\e[0m\r\nwrapped line\r\nthree\r\nfour"u8.ToArray();
         foreach (byte item in log)
             await session.FeedAsync(new byte[] { item });
         var snapshot = await session.SnapshotAsync(true);
@@ -34,6 +34,8 @@ public sealed class TerminalSessionTests
         Assert.IsTrue(view.Capture(int.MaxValue));
         Assert.AreEqual(EngineStyle.Bold, view.Frame.Rows[0].Cells[0].Style);
         Assert.AreEqual(0xff010203u, view.Frame.Rows[0].Cells[0].Foreground);
+        var indexed = view.Frame.Rows[0].Cells[3];
+        Assert.AreEqual((14, 52, 23), (indexed.ForegroundIndex, indexed.BackgroundIndex, indexed.UnderlineIndex));
     }
 
     [TestMethod]
@@ -51,6 +53,14 @@ public sealed class TerminalSessionTests
         Assert.AreEqual(new TerminalCommand(1, "echo x", "xy", 42, false), session.Commands.Single());
         Assert.IsNull(session.ActiveCommand);
         Assert.AreEqual(ShellIntegrationConfidence.Observed, session.IntegrationConfidence);
+    }
+
+    [TestMethod]
+    public async Task CommandEndingAtTheRightMarginIncludesThePendingWrapCell()
+    {
+        await using var session = new TerminalSession(new TerminalSessionOptions { Columns = 5 });
+        await session.FeedAsync("\e]133;C\a12345\e]133;D;0\a");
+        Assert.AreEqual("12345", session.Commands.Single().Output);
     }
 
     [TestMethod]
@@ -175,9 +185,9 @@ public sealed class TerminalSessionTests
 
     [TestMethod]
     [DoNotParallelize]
-    public void ObserversReceiveCoalescedStateAcrossScopeLifetimes()
+    public async Task ObserversReceiveCoalescedStateAcrossScopeLifetimes()
     {
-        using var session = new TerminalSession();
+        await using var session = new TerminalSession();
         using (var ui = UITest.Mount(() => UI.Text(() => session.Title)))
         {
             var feed = session.FeedAsync("\e]2;first\a\e]2;second\a");
@@ -185,7 +195,9 @@ public sealed class TerminalSessionTests
             ui.RunUntilIdle();
             ui.FindByText("second");
         }
+        await session.FeedAsync("\e]2;detached\a");
         using var next = UITest.Mount(() => UI.Text(() => session.Title));
+        next.FindByText("detached");
         var update = session.FeedAsync("\e]2;third\a");
         next.RunUntil(() => update.IsCompletedSuccessfully);
         next.RunUntilIdle();

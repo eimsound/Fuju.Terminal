@@ -17,8 +17,12 @@ public sealed partial class TerminalSession
     /// <summary>Launch a local process. The PTY's grid and any specified cell dimensions take precedence.</summary>
     public static TerminalSession StartLocal(LocalPtyOptions? process = null, TerminalSessionOptions? options = null)
     {
-        process ??= new();
         options ??= new();
+        process ??= new()
+        {
+            Columns = options.Columns, Rows = options.Rows,
+            CellWidth = options.CellWidth, CellHeight = options.CellHeight
+        };
         var pty = LocalPty.Start(process);
         try
         {
@@ -38,8 +42,8 @@ public sealed partial class TerminalSession
         internal bool Writable { get; } = writable;
         public Task<int> ExitCode => Task.FromResult(0);
 
-        public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken) =>
-            await stream.ReadAsync(buffer, cancellationToken).AsTask().WaitAsync(cancellationToken).ConfigureAwait(false);
+        public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken) =>
+            stream.ReadAsync(buffer, cancellationToken);
 
         public async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
         {

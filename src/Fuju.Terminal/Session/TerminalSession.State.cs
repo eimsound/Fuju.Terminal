@@ -22,6 +22,7 @@ public sealed partial class TerminalSession
     // Only a UI read subscribes. A separate root keeps the delivery alive across
     // remounts, and a headless producer never needs a dispatcher or a scope.
     private Inbox<bool>? _updates;
+    private WeakReference<Scope>? _observedIn;
     private bool _posted, _dirty;
     private int _revision;
 
@@ -29,11 +30,16 @@ public sealed partial class TerminalSession
     {
         lock (_gate)
         {
-            if (SynchronizationContext.Current != null && Scope.CurrentScope != null)
+            if (SynchronizationContext.Current != null && Scope.CurrentScope is { } scope)
             {
                 Track(ref _revision);
-                if (_updates == null && _disposed == 0)
+                // A dispatcher can disappear with a delivery pending. The
+                // next live observer reschedules it on the new dispatcher.
+                if (_disposed == 0 && (_observedIn == null || !_observedIn.TryGetTarget(out var previous)
+                    || previous.IsDisposed))
                 {
+                    _observedIn = new(scope);
+                    _updates?.Dispose();
                     var root = new Scope(null);
                     _updates = root.Run(() => new Inbox<bool>(_ =>
                     {
@@ -43,6 +49,8 @@ public sealed partial class TerminalSession
                         if (_disposed != 0 && !_running)
                             root.Dispose();
                     }));
+                    if (_posted)
+                        _updates.Send(true);
                 }
             }
             return field;
@@ -122,7 +130,7 @@ public sealed partial class TerminalSession
         {
             case EngineEvent.Writeback:
                 bool clipboard = data.StartsWith("\e]52;"u8) || data.StartsWith("\e]5522;"u8);
-                if (CanWrite && (clipboard ? _clipboard != null : _options.AllowQueries) &&
+                if (Writable && (clipboard ? _clipboard != null : _options.AllowQueries) &&
                     data.Length <= (2 << 20) - _replies.WrittenCount)
                     _replies.Write(data);
                 return default;
@@ -144,6 +152,10 @@ public sealed partial class TerminalSession
                 _notification = new(Encoding.UTF8.GetString(data), Encoding.UTF8.GetString(extra));
                 break;
             case EngineEvent.Progress: _progress = a == 0 ? null : new(a, b); break;
+            case EngineEvent.RenderHold:
+                if (a == 0)
+                    _forceCapture = false;
+                return default;
             case EngineEvent.Reset:
                 _title = _workingDirectory = "";
                 _progress = null;

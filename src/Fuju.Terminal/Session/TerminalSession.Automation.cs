@@ -3,7 +3,7 @@ using System.Text;
 namespace Fuju.Terminal;
 
 /// <summary>Portable text grid replay. Feed Vt to an empty grid of the same size.
-/// Version 1 reproduces text, resolved SGR styles, soft wraps and cursor position.
+/// Version 1 reproduces text, indexed and RGB SGR styles, soft wraps and cursor position.
 /// Images, links, application modes and shell metadata are excluded.</summary>
 public sealed record TerminalSnapshot(int Version, int Columns, int Rows, int HistoryRows,
     TerminalPoint Cursor, string Text, string Vt);
@@ -134,7 +134,8 @@ public sealed partial class TerminalSession
                 continue;
             if (pen.Style != cell.Style || pen.Underline != cell.Underline ||
                 pen.Foreground != cell.Foreground || pen.Background != cell.Background ||
-                pen.UnderlineColor != cell.UnderlineColor)
+                pen.UnderlineColor != cell.UnderlineColor || pen.ForegroundIndex != cell.ForegroundIndex ||
+                pen.BackgroundIndex != cell.BackgroundIndex || pen.UnderlineIndex != cell.UnderlineIndex)
             {
                 AppendStyle(vt, cell);
                 pen = cell;
@@ -172,14 +173,16 @@ public sealed partial class TerminalSession
         if ((style & EngineStyle.Strikethrough) != 0) vt.Append(";9");
         if ((style & EngineStyle.Overline) != 0) vt.Append(";53");
         if (cell.Underline != 0) vt.Append(";4:").Append((int)cell.Underline);
-        Color(vt, 38, cell.Foreground);
-        Color(vt, 48, cell.Background);
-        Color(vt, 58, cell.UnderlineColor);
+        Color(vt, 38, cell.ForegroundIndex, cell.Foreground);
+        Color(vt, 48, cell.BackgroundIndex, cell.Background);
+        Color(vt, 58, cell.UnderlineIndex, cell.UnderlineColor);
         vt.Append('m');
 
-        static void Color(StringBuilder vt, int channel, uint argb)
+        static void Color(StringBuilder vt, int channel, int index, uint argb)
         {
-            if (argb != 0)
+            if (index >= 0)
+                vt.Append($";{channel};5;{index}");
+            else if (argb != 0)
                 vt.Append($";{channel};2;{argb >> 16 & 255};{argb >> 8 & 255};{argb & 255}");
         }
     }

@@ -98,16 +98,18 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     }
 
     /// <summary>Whether program input is accepted.</summary>
-    public bool CanWrite => _running && _transport is not StreamTransport { Writable: false } && _disposed == 0;
+    public bool CanWrite => IsRunning && Writable;
+
+    private bool Writable => _running && _transport is not StreamTransport { Writable: false } && _disposed == 0;
 
     /// <summary>Completes after output has been drained and exit observed. Faults on read failure.</summary>
     public Task Completion => _reader;
 
     /// <summary>Current grid width.</summary>
-    public int Columns { get { lock (_gate) return _size.Columns; } }
+    public int Columns => Observe(ref _size).Columns;
 
     /// <summary>Current grid height.</summary>
-    public int Rows { get { lock (_gate) return _size.Rows; } }
+    public int Rows => Observe(ref _size).Rows;
 
     /// <summary>Feed UTF-8 or VT data. Keep the input stable until completion.</summary>
     public Task FeedAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) =>
@@ -166,6 +168,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
             return null;
         size.Validate();
         Reflow(size);
+        _dirty = true;
         Invalidate();
         return _running ? new(null, size) : null;
     }
@@ -177,7 +180,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         {
             await QueueAsync(() =>
             {
-                if (!CanWrite)
+                if (!Writable)
                     throw new InvalidOperationException("This terminal has no writable connection.");
                 return new(encode());
             }, token).ConfigureAwait(false);
@@ -259,12 +262,13 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
                 using var pending = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, job?.Token ?? default);
                 pending.Token.ThrowIfCancellationRequested();
                 if (output.Data is { } data)
-                    await _transport!.WriteAsync(data, pending.Token).ConfigureAwait(false);
+                    await _transport!.WriteAsync(data, pending.Token).AsTask().WaitAsync(_stop.Token)
+                        .ConfigureAwait(false);
                 else
                 {
                     var s = output.Size;
                     await _transport!.ResizeAsync(s.Columns, s.Rows, s.CellWidth, s.CellHeight, pending.Token)
-                        .ConfigureAwait(false);
+                        .AsTask().WaitAsync(_stop.Token).ConfigureAwait(false);
                 }
                 job?.Done.TrySetResult();
             }
@@ -279,7 +283,8 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         try
         {
             int count;
-            while ((count = await _transport!.ReadAsync(buffer, _stop.Token).ConfigureAwait(false)) != 0)
+            while ((count = await _transport!.ReadAsync(buffer, _stop.Token).AsTask()
+                .WaitAsync(_stop.Token).ConfigureAwait(false)) != 0)
                 await FeedAsync(buffer.AsMemory(0, count), _stop.Token).ConfigureAwait(false);
             int code = await _transport.ExitCode.WaitAsync(_stop.Token).ConfigureAwait(false);
             lock (_gate)
@@ -317,21 +322,26 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         return new(_closed.Task);
     }
 
+    private async Task StopTransportAsync()
+    {
+        try
+        {
+            await _stop.CancelAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_transport != null)
+                await _transport.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
     private async Task CloseAsync()
     {
         try
         {
             try
             {
-                try
-                {
-                    await _stop.CancelAsync().ConfigureAwait(false);
-                }
-                finally
-                {
-                    if (_transport != null)
-                        await _transport.DisposeAsync().ConfigureAwait(false);
-                }
+                await StopTransportAsync().ConfigureAwait(false);
             }
             finally
             {
