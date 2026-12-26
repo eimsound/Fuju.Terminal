@@ -6,6 +6,8 @@
 #include <string.h>
 
 #ifdef __EMSCRIPTEN__
+// The untrimmed import table includes the desktop PTY functions.
+#include "pty_api.h"
 #include <malloc.h>
 static void *wasm_alloc(void *ctx, size_t bytes, uint8_t log_align, uintptr_t ra) {
     return memalign((size_t)1 << log_align, bytes);
@@ -40,7 +42,6 @@ typedef struct {
 
 // Zero in a palette field means inherited or truecolor.
 enum BridgeConstants {
-    NO_ANIMATION = -1,
     SUCCESS = GHOSTTY_SUCCESS, OUT_OF_MEMORY = GHOSTTY_OUT_OF_MEMORY,
     OUT_OF_SPACE = GHOSTTY_OUT_OF_SPACE, NO_VALUE = GHOSTTY_NO_VALUE,
     PALETTE_SIZE = sizeof(((GhosttyRenderStateColors *)0)->palette) / sizeof(GhosttyColorRgb),
@@ -58,7 +59,6 @@ enum BridgeConstants {
 _Static_assert(PALETTE_SIZE - 1 + PALETTE_BIAS <= INDEX_MASK && UL_SHIFT + INDEX_BITS <= 32, "Cell metadata");
 
 typedef struct {
-    uint64_t id, serial;
     int32_t y, wrap, continuation, prompt;
 } Row;
 
@@ -89,11 +89,14 @@ typedef struct {
     uint32_t foreground, background, cursor_color;
     int32_t x, y, visible, blink;
     GhosttyCursorStyle shape;
-    int32_t tail, password;
+    int32_t tail, password, animated;
+    uint32_t palette_overrides;
+    int32_t foreground_override, background_override, cursor_override;
+    int32_t padding;
 } Frame;
 
-_Static_assert(sizeof(Row) == 32 && sizeof(Cell) == 40 && sizeof(Placement) == 80, "Managed frame layout");
-_Static_assert(sizeof(Frame) == 4 * sizeof(void *) + 80 && sizeof(ImageInfo) == 24, "Managed frame header");
+_Static_assert(sizeof(Row) == 16 && sizeof(Cell) == 40 && sizeof(Placement) == 80, "Managed frame layout");
+_Static_assert(sizeof(Frame) == 4 * sizeof(void *) + 104 && sizeof(ImageInfo) == 24, "Managed frame header");
 
 typedef enum {
     EVENT_WRITEBACK, EVENT_BELL, EVENT_TITLE, EVENT_WORKING_DIRECTORY, EVENT_RENDER_HOLD, EVENT_RESET,
@@ -200,7 +203,9 @@ static void resize_window(GhosttyTerminal t, void *p, const GhosttyTerminalResiz
         emit(p, EVENT_RESIZE, r->value.grid.columns, r->value.grid.rows, EMPTY, EMPTY, NULL);
 }
 static bool report_size(GhosttyTerminal t, void *p, GhosttySizeReportSize *size) {
-    *size = ((Engine *)p)->size;
+    Engine *e = p;
+    *size = e->size;
+    GET(COLS, &size->columns);
     return true;
 }
 static bool scheme(GhosttyTerminal t, void *p, GhosttyColorScheme *value) {
@@ -281,9 +286,61 @@ API int fuju_vt_new(Engine **out, Callback callback, void *context, uint16_t col
     else *out = e;
     return result;
 }
-API void fuju_vt_write(Engine *e, const uint8_t *bytes, size_t len) {
-    ghostty_terminal_vt_write(e->term, bytes, len);
+typedef struct {
+    int32_t columns, history, x, y, pending_wrap, alternate;
+} GridInfo;
+
+// Query the active grid without moving the viewport or consuming dirty rows.
+API int fuju_vt_grid(Engine *e, GridInfo *grid) {
+    uint16_t cols, x, y;
+    size_t history;
+    bool wrap;
+    GhosttyTerminalScreen screen;
+    TRY(GET(COLS, &cols));
+    TRY(GET(CURSOR_X, &x));
+    TRY(GET(CURSOR_Y, &y));
+    TRY(GET(CURSOR_PENDING_WRAP, &wrap));
+    TRY(GET(SCROLLBACK_ROWS, &history));
+    TRY(GET(ACTIVE_SCREEN, &screen));
+    if (history > INT32_MAX - e->size.rows) return GHOSTTY_LIMIT_EXCEEDED;
+    if (cols != e->size.columns) {
+        e->size.columns = cols;
+        TRY(ghostty_mouse_encoder_reset(e->mouse));
+    }
+    *grid = (GridInfo){cols, (int32_t)history, x, y, wrap, screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE};
+    return GHOSTTY_SUCCESS;
 }
+
+API int fuju_vt_write(Engine *e, const uint8_t *bytes, size_t len, size_t *consumed, GridInfo *grid) {
+    GhosttyTerminalWriteStop stop = {.size = sizeof(stop)};
+    int result = ghostty_terminal_vt_write_until(e->term, bytes, len, GHOSTTY_TERMINAL_BOUNDARY_OSC_END, &stop);
+    if (result != GHOSTTY_SUCCESS && result != GHOSTTY_NO_VALUE) return result;
+    *consumed = stop.consumed;
+    return fuju_vt_grid(e, grid);
+}
+
+API int fuju_vt_track(Engine *e, uint16_t x, int32_t y, GhosttyTrackedGridRef *pin) {
+    GhosttyPoint point = {.tag = GHOSTTY_POINT_TAG_SCREEN, .value = {.coordinate = {x, y}}};
+    return ghostty_terminal_grid_ref_track(e->term, point, pin);
+}
+
+API int fuju_vt_locate(GhosttyTrackedGridRef pin, int32_t *x, int32_t *y) {
+    GhosttyPointCoordinate point;
+    if (ghostty_tracked_grid_ref_point(pin, GHOSTTY_POINT_TAG_SCREEN, &point) != GHOSTTY_SUCCESS) return false;
+    *x = point.x;
+    *y = point.y;
+    return true;
+}
+
+API void fuju_vt_untrack(GhosttyTrackedGridRef pin) {
+    ghostty_tracked_grid_ref_free(pin);
+}
+
+API int fuju_vt_pull_history(Engine *e, int enabled) {
+    bool pull = enabled != 0;
+    return SET(RESIZE_PULL_SCROLLBACK, &pull);
+}
+
 API void fuju_vt_reset(Engine *e) { ghostty_terminal_reset(e->term); }
 
 static bool mode(Engine *e, GhosttyMode key) {
@@ -301,14 +358,15 @@ static GhosttyColorRgb unpack(uint32_t c) {
     return (GhosttyColorRgb){(uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c};
 }
 API int fuju_vt_colors(Engine *e, uint32_t foreground, uint32_t background, uint32_t cursor,
-                       int dark, const uint32_t *palette) {
+                       int dark, const uint32_t *palette, int count) {
     GhosttyColorRgb fg = unpack(foreground), bg = unpack(background), cur = unpack(cursor);
     e->dark = dark;
     TRY(SET(COLOR_FOREGROUND, &fg));
     TRY(SET(COLOR_BACKGROUND, &bg));
     TRY(SET(COLOR_CURSOR, cursor ? &cur : NULL));
     GhosttyColorRgb colors[PALETTE_SIZE];
-    if (palette) for (int i = 0; i < PALETTE_SIZE; ++i) colors[i] = unpack(palette[i]);
+    if (palette && count < PALETTE_SIZE) TRY(GET(COLOR_PALETTE_DEFAULT, colors));
+    for (int i = 0; i < count; ++i) colors[i] = unpack(palette[i]);
     return SET(COLOR_PALETTE, palette ? colors : NULL);
 }
 
@@ -404,16 +462,14 @@ static int read_row(Engine *e, uint16_t y, const GhosttyRenderStateColors *color
     if ((size_t)f->dirty >= INT32_MAX / cols) return GHOSTTY_LIMIT_EXCEEDED;
     RESERVE(cells, cell_cap, (f->dirty + 1) * cols);
     Row *row = &f->rows[f->dirty];
-    GhosttyRenderStateRowId id;
     GhosttyRow raw;
     bool wrap, continuation;
     GhosttyRowSemanticPrompt prompt;
-    TRY(ghostty_render_state_row_get(e->rows, GHOSTTY_RENDER_STATE_ROW_DATA_ID, &id));
     TRY(ghostty_render_state_row_get(e->rows, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &raw));
     TRY(ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP, &wrap));
     TRY(ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &continuation));
     TRY(ghostty_row_get(raw, GHOSTTY_ROW_DATA_SEMANTIC_PROMPT, &prompt));
-    *row = (Row){id.bits[0], id.bits[1], y, wrap, continuation, prompt};
+    *row = (Row){y, wrap, continuation, prompt};
     TRY(ghostty_render_state_row_get(e->rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &e->cells));
     Cell *cells = f->cells + cols * f->dirty++;
     for (size_t x = 0; x < cols; ++x) {
@@ -456,6 +512,8 @@ static int read_images(Engine *e) {
     return GHOSTTY_SUCCESS;
 }
 
+extern uint32_t fuju_terminal_color_overrides(GhosttyTerminal, bool *, bool *, bool *);
+
 API int fuju_vt_capture(Engine *e, int32_t offset, uint64_t now, int full, int force, Frame **out) {
     *out = NULL;
     if (e->held && !force) return GHOSTTY_SUCCESS;
@@ -479,8 +537,15 @@ API int fuju_vt_capture(Engine *e, int32_t offset, uint64_t now, int full, int f
     GhosttyKittyGraphics graphics;
     TRY(GET(KITTY_GRAPHICS, &graphics));
     int tick = ghostty_kitty_graphics_animation_tick(graphics, now, &f->next_ms);
-    if (tick == GHOSTTY_NO_VALUE) f->next_ms = (uint64_t)NO_ANIMATION;
-    else if (tick) return tick;
+    f->animated = tick == GHOSTTY_SUCCESS;
+    if (!f->animated && tick != GHOSTTY_NO_VALUE) return tick;
+    bool fg, bg, cur;
+    uint32_t overrides = fuju_terminal_color_overrides(e->term, &fg, &bg, &cur);
+    full |= overrides != f->palette_overrides || fg != f->foreground_override || bg != f->background_override;
+    f->palette_overrides = overrides;
+    f->foreground_override = fg;
+    f->background_override = bg;
+    f->cursor_override = cur;
     TRY(ghostty_render_state_update(e->state, e->term));
     GhosttyRenderStateColors colors = {.size = sizeof(colors)};
     GhosttyRenderStateCursor cursor = {.size = sizeof(cursor)};

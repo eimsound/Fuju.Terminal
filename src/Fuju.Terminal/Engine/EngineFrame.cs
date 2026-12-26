@@ -31,7 +31,6 @@ internal sealed class EngineRow
     private EngineCell[] _cells = [];
     private uint[] _scalars = [];
     internal ReadOnlySpan<EngineCell> Cells => _cells;
-    internal (ulong, ulong) Identity { get; private set; }
     internal bool Wrap { get; private set; }
     internal bool Continuation { get; private set; }
     internal int Prompt { get; private set; }
@@ -45,7 +44,6 @@ internal sealed class EngineRow
 
     internal unsafe void Copy(in EngineNative.Row row, EngineCell* cells, uint* scalars, int columns)
     {
-        Identity = (row.Id, row.Serial);
         Wrap = row.Wrap != 0;
         Continuation = row.Continuation != 0;
         Prompt = row.Prompt;
@@ -75,6 +73,10 @@ internal sealed class EngineFrame
     internal ReadOnlySpan<EngineRow> Rows => _rows;
     internal ReadOnlySpan<int> DirtyRows => _dirty.AsSpan(0, _dirtyCount);
     internal ReadOnlySpan<EnginePlacement> Images => _images.AsSpan(0, _imageCount);
+    internal uint PaletteOverrides { get; private set; }
+    internal bool ForegroundOverride { get; private set; }
+    internal bool BackgroundOverride { get; private set; }
+    internal bool CursorOverride { get; private set; }
     internal ulong? NextAnimationMs { get; private set; }
     internal ulong PlacementsGeneration { get; private set; }
     internal int Columns { get; private set; }
@@ -103,7 +105,11 @@ internal sealed class EngineFrame
         Foreground = f->Foreground;
         Background = f->Background;
         Cursor = new(f->X, f->Y, f->Visible != 0, f->Blink != 0, f->Shape, f->Tail != 0, f->Password != 0, f->CursorColor);
-        NextAnimationMs = f->NextMs == unchecked((ulong)EngineNative.NoAnimation) ? null : f->NextMs;
+        PaletteOverrides = f->PaletteOverrides;
+        ForegroundOverride = f->ForegroundOverride != 0;
+        BackgroundOverride = f->BackgroundOverride != 0;
+        CursorOverride = f->CursorOverride != 0;
+        NextAnimationMs = f->Animated != 0 ? f->NextMs : null;
         PlacementsGeneration = f->Generation;
         _dirtyCount = f->Dirty;
         for (int i = 0; i < _dirtyCount; i++)

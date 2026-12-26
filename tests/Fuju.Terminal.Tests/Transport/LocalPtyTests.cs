@@ -8,6 +8,22 @@ namespace Fuju.Terminal.Tests;
 public sealed class LocalPtyTests
 {
     [TestMethod]
+    public async Task UnixShutdownLetsTheShellFlushBeforeForcedTermination()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var terminal = LocalPty.Start(new()
+        {
+            FileName = "/bin/sh",
+            Arguments = ["-c", "trap 'exit 42' HUP; echo ready; while :; do read line; done"]
+        });
+        await new Output(terminal, timeout.Token).UntilAsync("ready");
+        await terminal.DisposeAsync().AsTask().WaitAsync(timeout.Token);
+        Assert.AreEqual(42, await terminal.ExitCode);
+    }
+
+    [TestMethod]
     public async Task TerminalResizesAndDrainsOutputThroughExit()
     {
         Assert.IsTrue(LocalPty.IsSupported);

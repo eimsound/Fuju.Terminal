@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 
 namespace Fuju.Terminal;
 
-internal sealed partial class UnixPty : PtyBackend
+internal sealed class UnixPty : PtyBackend
 {
     private readonly int _master, _wakeRead, _wakeWrite;
     private readonly Lock _sync = new();
@@ -21,7 +21,7 @@ internal sealed partial class UnixPty : PtyBackend
     {
         get
         {
-            try { return Native.Available() == 1; }
+            try { return EngineNative.PtyAvailable() == 1; }
             catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
             {
                 return false;
@@ -33,7 +33,7 @@ internal sealed partial class UnixPty : PtyBackend
         string cwd, LocalPtyOptions options)
     {
         string path = Resolve(file, cwd, env);
-        var size = new WindowSize(options.Columns, options.Rows, options.CellWidth, options.CellHeight);
+        var size = Dimensions(options.Columns, options.Rows, options.CellWidth, options.CellHeight);
         var argv = new nint[arguments.Length + 2];
         var envp = new nint[env.Count + 1];
         try
@@ -46,7 +46,7 @@ internal sealed partial class UnixPty : PtyBackend
                 envp[index++] = Marshal.StringToCoTaskMemUTF8(key + "=" + value);
             fixed (nint* args = argv, variables = envp)
             {
-                int error = Native.Start(path, args, variables, cwd, &size, out _master,
+                int error = EngineNative.PtyStart(path, args, variables, cwd, &size, out _master,
                     out _wakeRead, out _wakeWrite, out int pid);
                 if (error != 0)
                     throw new Win32Exception(error, $"Could not start '{file}' in '{cwd}': {new Win32Exception(error).Message}");
@@ -70,8 +70,8 @@ internal sealed partial class UnixPty : PtyBackend
         {
             Stop();
             _poll?.GetAwaiter().GetResult();
-            Native.Close(_master, _wakeRead, _wakeWrite);
-            Native.Reap(ProcessId);
+            EngineNative.PtyClose(_master, _wakeRead, _wakeWrite);
+            EngineNative.PtyReap(ProcessId);
             throw;
         }
     }
@@ -83,7 +83,7 @@ internal sealed partial class UnixPty : PtyBackend
         foreach (string dir in (env.GetValueOrDefault("PATH") ?? "/usr/bin:/bin").Split(':'))
         {
             string path = Path.Combine(cwd, dir, file);
-            if (Native.Executable(path) != 0 && !Directory.Exists(path))
+            if (EngineNative.PtyExecutable(path) != 0 && !Directory.Exists(path))
                 return path;
         }
         throw new FileNotFoundException("Could not find an executable on PATH.", file);
@@ -91,14 +91,14 @@ internal sealed partial class UnixPty : PtyBackend
 
     private void WaitForExit()
     {
-        int result = Native.Wait(ProcessId);
+        int result = EngineNative.PtyWait(ProcessId);
         lock (_sync)
         {
             if (result < 0)
                 Exit.SetException(new Win32Exception(-result));
             else
             {
-                Native.Reap(ProcessId);
+                EngineNative.PtyReap(ProcessId);
                 Exit.SetResult(result);
             }
         }
@@ -123,19 +123,19 @@ internal sealed partial class UnixPty : PtyBackend
                     _writer?.TrySetException(_pollError);
                     return;
                 }
-                if ((ready & 1) != 0)
+                if ((ready & (int)PtyReady.Read) != 0)
                 {
                     _reader?.TrySetResult();
                     _reader = null;
                 }
-                if ((ready & 2) != 0)
+                if ((ready & (int)PtyReady.Write) != 0)
                 {
                     _writer?.TrySetResult();
                     _writer = null;
                 }
-                interests = (_reader != null ? 1 : 0) | (_writer != null ? 2 : 0);
+                interests = (_reader != null ? (int)PtyReady.Read : 0) | (_writer != null ? (int)PtyReady.Write : 0);
             }
-            ready = Native.Poll(_master, _wakeRead, interests);
+            ready = EngineNative.PtyPoll(_master, _wakeRead, interests);
         }
     }
 
@@ -148,7 +148,7 @@ internal sealed partial class UnixPty : PtyBackend
             if (waiter == null)
             {
                 waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                Native.Wake(_wakeWrite);
+                EngineNative.PtyWake(_wakeWrite);
             }
             return waiter.Task.WaitAsync(token);
         }
@@ -160,15 +160,16 @@ internal sealed partial class UnixPty : PtyBackend
         {
             token.ThrowIfCancellationRequested();
             int count;
+            PtyTransfer result;
             unsafe
             {
                 fixed (byte* data = buffer.Span)
-                    count = Native.Transfer(_master, data, buffer.Length, 0);
+                    result = EngineNative.PtyTransfer(_master, data, buffer.Length, 0, out count);
             }
-            if (count >= 0)
+            if (result == PtyTransfer.Complete)
                 return count;
-            if (count != -1)
-                throw new IOException("PTY read failed.", new Win32Exception(-count - 1));
+            if (result == PtyTransfer.Error)
+                throw new IOException("PTY read failed.", new Win32Exception(count));
             await ReadyAsync(ref _reader, token).ConfigureAwait(false);
         }
     }
@@ -181,24 +182,25 @@ internal sealed partial class UnixPty : PtyBackend
             if (ExitCode.IsCompleted)
                 throw new IOException("The child process has exited.");
             int count;
+            PtyTransfer result;
             unsafe
             {
                 fixed (byte* data = buffer.Span)
-                    count = Native.Transfer(_master, data, buffer.Length, 1);
+                    result = EngineNative.PtyTransfer(_master, data, buffer.Length, 1, out count);
             }
-            if (count > 0)
+            if (result == PtyTransfer.Complete && count > 0)
                 buffer = buffer[count..];
-            else if (count == -1)
+            else if (result == PtyTransfer.Retry)
                 await ReadyAsync(ref _writer, token).ConfigureAwait(false);
             else
-                throw new IOException("PTY write failed.", count == 0 ? null : new Win32Exception(-count - 1));
+                throw new IOException("PTY write failed.", count == 0 ? null : new Win32Exception(count));
         }
     }
 
     internal override unsafe void Resize(int cols, int rows, int cellWidth, int cellHeight)
     {
-        var size = new WindowSize(cols, rows, cellWidth, cellHeight);
-        int error = Native.Resize(_master, &size);
+        var size = Dimensions(cols, rows, cellWidth, cellHeight);
+        int error = EngineNative.PtyResize(_master, &size);
         if (error != 0)
             throw new Win32Exception(error);
     }
@@ -209,53 +211,32 @@ internal sealed partial class UnixPty : PtyBackend
         {
             _stopping = true;
             if (!ExitCode.IsCompleted)
-                Native.Stop(ProcessId);
-            Native.Wake(_wakeWrite);
+                EngineNative.PtyStop(ProcessId, 1);
+            EngineNative.PtyWake(_wakeWrite);
         }
     }
 
     public override async ValueTask DisposeAsync()
     {
+        lock (_sync)
+        {
+            if (!ExitCode.IsCompleted)
+                EngineNative.PtyStop(ProcessId, 0);
+        }
+        // Ours: let an interactive shell flush history and notify its jobs,
+        // but bound shutdown even if a foreground program ignores SIGHUP.
+        if (!ExitCode.IsCompleted)
+            await Task.WhenAny(ExitCode, Task.Delay(250)).ConfigureAwait(false);
         Stop();
         await _poll.ConfigureAwait(false);
-        Native.Close(_master, _wakeRead, _wakeWrite);
+        EngineNative.PtyClose(_master, _wakeRead, _wakeWrite);
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private readonly struct WindowSize(int cols, int rows, int width, int height)
+    private static PtySize Dimensions(int cols, int rows, int width, int height) => new()
     {
-        private readonly ushort _rows = (ushort)rows;
-        private readonly ushort _cols = (ushort)cols;
-        private readonly ushort _width = (ushort)Math.Min(ushort.MaxValue, (long)cols * width);
-        private readonly ushort _height = (ushort)Math.Min(ushort.MaxValue, (long)rows * height);
-    }
-
-    private static unsafe partial class Native
-    {
-        private const string Module = "fuju_terminal";
-
-        [LibraryImport(Module, EntryPoint = "pty_available")]
-        internal static partial int Available();
-        [LibraryImport(Module, EntryPoint = "pty_executable", StringMarshalling = StringMarshalling.Utf8)]
-        internal static partial int Executable(string path);
-        [LibraryImport(Module, EntryPoint = "pty_start", StringMarshalling = StringMarshalling.Utf8)]
-        internal static partial int Start(string path, nint* args, nint* env, string cwd, WindowSize* size,
-            out int master, out int wakeRead, out int wakeWrite, out int pid);
-        [LibraryImport(Module, EntryPoint = "pty_resize")]
-        internal static partial int Resize(int fd, WindowSize* size);
-        [LibraryImport(Module, EntryPoint = "pty_transfer")]
-        internal static partial int Transfer(int fd, byte* data, int count, int writing);
-        [LibraryImport(Module, EntryPoint = "pty_poll")]
-        internal static partial int Poll(int fd, int wake, int interests);
-        [LibraryImport(Module, EntryPoint = "pty_wake")]
-        internal static partial void Wake(int fd);
-        [LibraryImport(Module, EntryPoint = "pty_wait")]
-        internal static partial int Wait(int pid);
-        [LibraryImport(Module, EntryPoint = "pty_reap")]
-        internal static partial void Reap(int pid);
-        [LibraryImport(Module, EntryPoint = "pty_stop")]
-        internal static partial void Stop(int pid);
-        [LibraryImport(Module, EntryPoint = "pty_close")]
-        internal static partial void Close(int fd, int wakeRead, int wakeWrite);
-    }
+        Columns = (ushort)cols,
+        Rows = (ushort)rows,
+        PixelWidth = (ushort)Math.Min(ushort.MaxValue, (long)cols * width),
+        PixelHeight = (ushort)Math.Min(ushort.MaxValue, (long)rows * height)
+    };
 }

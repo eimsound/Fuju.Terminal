@@ -25,7 +25,10 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
     private int _offset;
     private byte[] _buffer = new byte[256];
 
-    internal int Columns { get; private set; }
+    private readonly HashSet<nint> _pins = [];
+    internal EngineNative.GridInfo Grid { get; private set; }
+    internal int Columns => Grid.Columns;
+    internal bool Alternate => Grid.Alternate != 0;
     internal int Rows { get; private set; }
     internal bool Held { get; private set; }
 
@@ -42,7 +45,8 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
         Check(EngineNative.New(out _handle, EngineNative.Callback(&Dispatch), GCHandle.ToIntPtr(_context),
             (ushort)columns, (ushort)rows, (uint)cellWidth, (uint)cellHeight, (nuint)historyLines,
             (nuint)historyBytes, (ulong)imageBytes));
-        Columns = columns;
+        Check(EngineNative.Grid(_handle, out var grid));
+        Grid = grid;
         Rows = rows;
     }
 
@@ -60,6 +64,9 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
     {
         if (_handle != 0)
         {
+            foreach (var pin in _pins)
+                EngineNative.Untrack(pin);
+            _pins.Clear();
             EngineNative.Free(_handle);
             _handle = 0;
         }
@@ -140,15 +147,73 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
 
     internal void Write(ReadOnlySpan<byte> bytes)
     {
+        do
+            bytes = bytes[WriteUntilBoundary(bytes)..];
+        while (!bytes.IsEmpty);
+    }
+
+    internal int WriteUntilBoundary(ReadOnlySpan<byte> bytes)
+    {
         using var call = new Call(this);
+        if (bytes.IsEmpty)
+            return 0;
         fixed (byte* data = bytes)
-            EngineNative.Write(_handle, data, (nuint)bytes.Length);
+        {
+            Check(EngineNative.Write(_handle, data, (nuint)bytes.Length, out var consumed, out var grid));
+            if (consumed == 0)
+                throw new InvalidOperationException("Terminal parser made no progress.");
+            if (Columns != grid.Columns || Grid.Alternate != grid.Alternate)
+                _last = null;
+            Grid = grid;
+            return checked((int)consumed);
+        }
+    }
+
+    internal void SetPullHistory(bool enabled)
+    {
+        using var call = new Call(this);
+        Check(EngineNative.PullHistory(_handle, enabled ? 1 : 0));
+    }
+
+    internal struct Pin
+    {
+        internal nint Handle;
+        internal bool Alternate;
+        internal readonly bool IsSet => Handle != 0;
+    }
+
+    internal void Clear(ref Pin pin)
+    {
+        if (pin.IsSet && _pins.Remove(pin.Handle))
+            EngineNative.Untrack(pin.Handle);
+        pin = default;
+    }
+
+    internal void Track(ref Pin pin, int column, int row)
+    {
+        using var call = new Call(this);
+        Clear(ref pin);
+        if ((uint)column >= Columns || (uint)row >= Grid.History + Rows)
+            return;
+        Check(EngineNative.Track(_handle, (ushort)column, row, out pin.Handle));
+        pin.Alternate = Alternate;
+        _pins.Add(pin.Handle);
+    }
+
+    internal bool Locate(in Pin pin, out int column, out int row)
+    {
+        using var call = new Call(this);
+        column = row = 0;
+        return pin.IsSet && pin.Alternate == Alternate &&
+            EngineNative.Locate(pin.Handle, out column, out row) != 0;
     }
 
     internal void Reset()
     {
         using var call = new Call(this);
         EngineNative.Reset(_handle);
+        Check(EngineNative.Grid(_handle, out var grid));
+        Grid = grid;
         _last = null;
     }
 
@@ -157,7 +222,8 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
         using var call = new Call(this);
         ValidateSize(columns, rows, cellWidth, cellHeight);
         Check(EngineNative.Resize(_handle, (ushort)columns, (ushort)rows, (uint)cellWidth, (uint)cellHeight));
-        Columns = columns;
+        Check(EngineNative.Grid(_handle, out var grid));
+        Grid = grid;
         Rows = rows;
         _last = null;
     }
@@ -165,10 +231,10 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
     internal void SetColors(uint foreground, uint background, uint cursor, bool dark, ReadOnlySpan<uint> palette = default)
     {
         using var call = new Call(this);
-        if (!palette.IsEmpty && palette.Length != EngineNative.PaletteSize)
-            throw new ArgumentException($"A terminal palette contains {EngineNative.PaletteSize} colors.", nameof(palette));
+        if (palette.Length is not (0 or 16 or EngineNative.PaletteSize))
+            throw new ArgumentException($"A terminal palette contains 16 or {EngineNative.PaletteSize} colors.", nameof(palette));
         fixed (uint* p = palette)
-            Check(EngineNative.Colors(_handle, foreground, background, cursor, dark ? 1 : 0, p));
+            Check(EngineNative.Colors(_handle, foreground, background, cursor, dark ? 1 : 0, p, palette.Length));
         _last = null;
     }
 

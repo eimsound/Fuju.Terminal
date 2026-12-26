@@ -2,6 +2,7 @@
 // acquire locks that another thread held at fork.
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
+#include "pty_api.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -15,16 +16,9 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
-#if __has_include(<util.h>)
-#include <util.h>
-#else
-// Zig's Darwin headers omit util.h. libSystem provides forkpty.
-#include <termios.h>
-pid_t forkpty(int *, char *, struct termios *, struct winsize *);
-#endif
 #else
 #include <dirent.h>
-#include <pty.h>
+
 #endif
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -39,7 +33,7 @@ static int set_flags(int fd, int nonblocking)
     return nonblocking ? fcntl(fd, F_SETFL, O_NONBLOCK) : 0;
 }
 
-// Keep both ends out of login_tty's way even in a GUI process with no stdio.
+// Keep both ends out of the way of dup2 even in a GUI process with no stdio.
 static int make_pipe(int ends[2], int nonblocking)
 {
 #ifdef __linux__
@@ -141,19 +135,55 @@ static int close_extra_fds(int limit)
     return 0;
 }
 
-API int pty_available(void)
+API int fuju_pty_available(void)
 {
-    int fd = posix_openpt(O_RDWR | O_NOCTTY);
+    int fd = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (fd < 0)
         return 0;
     close(fd);
     return 1;
 }
 
-API int pty_start(const char *path, char *const argv[], char *const env[],
-                  const char *cwd, struct winsize *size, int *master,
+static int open_slave(int fd)
+{
+    char name[128];
+#ifdef __APPLE__
+    if (ioctl(fd, TIOCPTYGRANT) < 0 || ioctl(fd, TIOCPTYUNLK) < 0 ||
+        ioctl(fd, TIOCPTYGNAME, name) < 0)
+        return -1;
+#else
+    if (grantpt(fd) < 0 || unlockpt(fd) < 0)
+        return -1;
+#ifdef TIOCGPTPEER
+    int peer = ioctl(fd, TIOCGPTPEER, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (peer >= 0)
+        return peer;
+#endif
+    int error = ptsname_r(fd, name, sizeof(name));
+    if (error) {
+        errno = error;
+        return -1;
+    }
+#endif
+    return open(name, O_RDWR | O_NOCTTY | O_CLOEXEC);
+}
+
+static struct winsize dimensions(const PtySize *size)
+{
+    return (struct winsize){ .ws_row = size->rows, .ws_col = size->columns,
+        .ws_xpixel = size->pixel_width, .ws_ypixel = size->pixel_height };
+}
+
+API int fuju_pty_start(const char *path, char *const argv[], char *const env[],
+                  const char *cwd, const PtySize *size, int *master,
                   int *wake_read, int *wake_write, int *child)
 {
+    struct sigaction child_action;
+    if (sigaction(SIGCHLD, NULL, &child_action) < 0)
+        return errno;
+    if (child_action.sa_handler == SIG_IGN || (child_action.sa_flags & SA_NOCLDWAIT))
+        return ECHILD;
+
     int status[2], wake[2];
     int error = make_pipe(status, 0);
     if (error)
@@ -162,6 +192,17 @@ API int pty_start(const char *path, char *const argv[], char *const env[],
     if (error)
         goto close_status;
 
+    int fd = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0) {
+        error = errno;
+        goto close_wake;
+    }
+    int slave = open_slave(fd);
+    struct winsize window = dimensions(size);
+    if (slave < 0 || ioctl(slave, TIOCSWINSZ, &window) < 0) {
+        error = errno;
+        goto close_pair;
+    }
     int limit = descriptor_limit();
 
     struct sigaction action = { .sa_handler = SIG_DFL };
@@ -170,11 +211,21 @@ API int pty_start(const char *path, char *const argv[], char *const env[],
     sigfillset(&blocked);
     error = pthread_sigmask(SIG_SETMASK, &blocked, &previous);
     if (error)
-        goto close_wake;
+        goto close_pair;
 
-    int fd;
-    pid_t pid = forkpty(&fd, NULL, NULL, size);
+    // forkpty hides failures in login_tty. Report each child setup failure
+    // through the same CLOEXEC pipe as execve, before unblocking signals.
+    pid_t pid = fork();
     if (pid == 0) {
+        if (setsid() < 0 || ioctl(slave, TIOCSCTTY, 0) < 0)
+            goto failed;
+        for (int i = 0; i < 3; ++i) {
+            if (slave == i) {
+                if (fcntl(i, F_SETFD, 0) < 0)
+                    goto failed;
+            } else if (dup2(slave, i) < 0)
+                goto failed;
+        }
         for (int sig = 1; sig < NSIG; sig++)
             sigaction(sig, &action, NULL);
         sigprocmask(SIG_SETMASK, &action.sa_mask, NULL);
@@ -199,7 +250,8 @@ failed:
     error = errno;
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (pid < 0)
-        goto close_wake;
+        goto close_pair;
+    close(slave);
 
     close(status[1]);
     int child_error;
@@ -225,6 +277,10 @@ failed:
     close(wake[1]);
     return error;
 
+close_pair:
+    if (slave >= 0)
+        close(slave);
+    close(fd);
 close_wake:
     close(wake[0]);
     close(wake[1]);
@@ -234,50 +290,53 @@ close_status:
     return error;
 }
 
-API int pty_resize(int fd, const struct winsize *size)
+API int fuju_pty_resize(int fd, const PtySize *size)
 {
-    return ioctl(fd, TIOCSWINSZ, size) < 0 ? errno : 0;
+    struct winsize window = dimensions(size);
+    return ioctl(fd, TIOCSWINSZ, &window) < 0 ? errno : 0;
 }
 
-// Nonnegative byte count, -1 for would-block, otherwise -(errno + 1).
-API int pty_transfer(int fd, void *buffer, int count, int writing)
+API PtyTransfer fuju_pty_transfer(int fd, uint8_t *data, int count, int writing, int *result)
 {
     ssize_t n;
     do {
-        n = writing ? write(fd, buffer, count) : read(fd, buffer, count);
+        n = writing ? write(fd, data, count) : read(fd, data, count);
     } while (n < 0 && errno == EINTR);
-    if (n >= 0)
-        return (int)n;
-    if (!writing && errno == EIO) // Linux reports slave hangup as EIO.
-        return 0;
-    return errno == EAGAIN || errno == EWOULDBLOCK ? -1 : -errno - 1;
+    if (n >= 0 || (!writing && errno == EIO)) {
+        *result = n < 0 ? 0 : (int)n; // Linux reports slave hangup as EIO.
+        return PTY_TRANSFER_COMPLETE;
+    }
+    *result = errno;
+    return errno == EAGAIN || errno == EWOULDBLOCK ? PTY_TRANSFER_RETRY : PTY_TRANSFER_ERROR;
 }
 
-API int pty_poll(int fd, int wake, int interests)
+API int fuju_pty_poll(int fd, int wake, int interests)
 {
     struct pollfd fds[2] = {
-        { interests ? fd : -1, (interests & 1 ? POLLIN : 0) | (interests & 2 ? POLLOUT : 0), 0 },
+        { interests ? fd : -1, (interests & PTY_READY_READ ? POLLIN : 0) | (interests & PTY_READY_WRITE ? POLLOUT : 0), 0 },
         { wake, POLLIN, 0 }
     };
     while (poll(fds, 2, -1) < 0)
         if (errno != EINTR)
             return -errno;
+    if ((fds[0].revents | fds[1].revents) & POLLNVAL)
+        return -EBADF;
     if (fds[1].revents) {
         char bytes[128];
         while (read(wake, bytes, sizeof(bytes)) > 0) {}
     }
-    if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+    if (fds[0].revents & (POLLERR | POLLHUP))
         return interests;
-    return (fds[0].revents & POLLIN ? 1 : 0) | (fds[0].revents & POLLOUT ? 2 : 0);
+    return (fds[0].revents & POLLIN ? PTY_READY_READ : 0) | (fds[0].revents & POLLOUT ? PTY_READY_WRITE : 0);
 }
 
-API void pty_wake(int fd)
+API void fuju_pty_wake(int fd)
 {
     while (write(fd, "", 1) < 0 && errno == EINTR) {}
 }
 
 // Keep the pid reserved until the parent reaps it under its lifetime lock.
-API int pty_wait(int pid)
+API int fuju_pty_wait(int pid)
 {
     siginfo_t info;
     while (waitid(P_PID, pid, &info, WEXITED | WNOWAIT) < 0)
@@ -286,25 +345,30 @@ API int pty_wait(int pid)
     return info.si_code == CLD_EXITED ? info.si_status : 128 + info.si_status;
 }
 
-API void pty_reap(int pid)
+API void fuju_pty_reap(int pid)
 {
     reap(pid);
 }
 
-API void pty_stop(int pid)
+API void fuju_pty_stop(int pid, int force)
 {
+    if (!force) {
+        if (kill(-pid, SIGHUP) < 0)
+            kill(pid, SIGHUP);
+        return;
+    }
     kill(-pid, SIGKILL);
     kill(pid, SIGKILL);
 }
 
-API void pty_close(int fd, int wake_read, int wake_write)
+API void fuju_pty_close(int fd, int wake_read, int wake_write)
 {
     close(fd);
     close(wake_read);
     close(wake_write);
 }
 
-API int pty_executable(const char *path)
+API int fuju_pty_executable(const char *path)
 {
     return access(path, X_OK) == 0;
 }

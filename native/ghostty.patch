@@ -203,3 +203,60 @@
  test {
      refAllDeclsRecursive(@This());
  }
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -840,0 +841,37 @@
++
++// IL/DL (including SD) copy cells without moving PageList pins. Only
++// move external grid references, leaving cursor and image pins alone.
++fn moveTrackedLines(context: *anyopaque, count: usize, insert: bool) void {
++    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(context));
++    const t = wrapper.terminal;
++    const pages = &t.screens.active.pages;
++    const region = t.scrolling_region;
++    const top = t.screens.active.cursor.y;
++    for (wrapper.tracked_grid_refs.keys()) |ref| {
++        if (ref.screen_key != t.screens.active_key or
++            ref.screen_generation != t.screens.generation(ref.screen_key) or ref.pin.garbage) continue;
++        const pos = (pages.pointFromPin(.active, ref.pin.*) orelse continue).coord();
++        if (pos.y < top or pos.y > region.bottom or pos.x < region.left or pos.x > region.right) continue;
++        const available = if (insert) region.bottom - pos.y else pos.y - top;
++        if (count > available) {
++            ref.pin.garbage = true;
++            continue;
++        }
++        const y = if (insert) pos.y + count else pos.y - count;
++        ref.pin.* = pages.pin(.{ .active = .{ .x = pos.x, .y = @intCast(y) } }).?;
++    }
++}
++
++// The public color getters lose the distinction between unset and an
++// explicit OSC color equal to the host default.
++pub fn color_overrides(terminal_: Terminal, fg: *bool, bg: *bool, cursor: *bool) callconv(lib.calling_conv) u32 {
++    const colors = &terminal_.?.terminal.colors;
++    fg.* = colors.foreground.override != null;
++    bg.* = colors.background.override != null;
++    cursor.* = colors.cursor.override != null;
++    var mask: u32 = 0;
++    for (0..16) |i| {
++        if (colors.palette.mask.isSet(i)) mask |= @as(u32, 1) << @intCast(i);
++    }
++    return mask;
++}
+@@ -2215,0 +2253 @@
++    t.line_shift = .{ .context = wrapper, .move = moveTrackedLines };
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -320,0 +321 @@
++        @export(&c.terminal.color_overrides, .{ .name = "fuju_terminal_color_overrides" });
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -49,0 +50,4 @@
++line_shift: ?struct {
++    context: *anyopaque,
++    move: *const fn (*anyopaque, usize, bool) void,
++} = null,
+@@ -3781,0 +3786 @@
++    if (self.line_shift) |shift| shift.move(shift.context, adjusted_count, true);
+@@ -3966,0 +3972 @@
++    if (self.line_shift) |shift| shift.move(shift.context, adjusted_count, false);

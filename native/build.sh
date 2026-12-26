@@ -20,13 +20,13 @@ case "$target" in
     x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)
         triple=$arch-linux-gnu
         [ "$arch" != x86_64 ] || cpu=x86_64_v3
-        args="-lm -lutil" ;;
+        args="-lm" ;;
     aarch64-apple-darwin) triple=aarch64-macos.27.0; sdk=macosx; apple=arm64-apple-macos27.0 ;;
     aarch64-apple-ios) triple=aarch64-ios.27.0; sdk=iphoneos; apple=arm64-apple-ios27.0 ;;
     aarch64-apple-ios-sim) triple=aarch64-ios.27.0-simulator; sdk=iphonesimulator; apple=arm64-apple-ios27.0-simulator ;;
     aarch64-linux-android|x86_64-linux-android)
-        export ANDROID_NDK_HOME=${NDK:-${ANDROID_NDK_HOME:?Set NDK or ANDROID_NDK_HOME}}
-        bin=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$(uname -s | tr A-Z a-z)-x86_64/bin
+        export ANDROID_NDK_HOME="${NDK:-${ANDROID_NDK_HOME:?Set NDK or ANDROID_NDK_HOME}}"
+        bin=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$(uname -s | tr '[:upper:]' '[:lower:]')-x86_64/bin
         cc=$bin/${target}30-clang
         triple=$target.30
         args="-lm -ldl" ;;
@@ -102,16 +102,31 @@ case "$target" in
     *-linux-gnu|*-apple-darwin)
         compile pty
         set -- "$@" "$build/pty.o" ;;
-    *-emscripten)
-        compile pty_wasm
-        set -- "$@" "$build/pty_wasm.o" ;;
 esac
 # Zig stores absolute paths as archive member names. Repack with basenames.
 objects=$(mktemp -d "$build/objects.XXXXXX")
 (
     cd "$objects"
     zig ar x "$build/lib/$ziglib"
-    chmod u+r ./*
+    chmod u+rw ./*
+    # Hidden visibility does not isolate two static copies of the PNG
+    # decoder. Rename both definitions and references before archiving.
+    if [ "$target" = wasm32-unknown-emscripten ]; then
+        python3 "$root/wasm_symbols.py" wuffs-*.o ghostty-*.o
+    else
+        nm=llvm-nm
+        copy=llvm-objcopy
+        if ! command -v "$nm" >/dev/null; then
+            nm=llvm-nm-19
+            copy=llvm-objcopy-19
+        fi
+        "$nm" --defined-only --extern-only wuffs-*.o* >definitions
+        awk '$3 ~ /wuffs/ {print $3, "fuju_terminal_" $3}' definitions >names
+        test -s names
+        for object in wuffs-*.o* ghostty-*.o*; do
+            "$copy" --redefine-syms=names "$object"
+        done
+    fi
     case "$target" in
         *-msvc) zig ar --format=coff rcsD "$lib" ./*.obj "$@" ;;
         *-apple-*) zig ar --format=darwin rcsD "$lib" ./*.o "$@" ;;
@@ -125,8 +140,12 @@ for arg in $args; do echo "$arg" >>"$out/linker-args.txt"; done
 case "$target" in
     *-android)
         echo '{ global: fuju_*; local: *; };' >"$build/exports.map"
+        # Arguments are the fixed linker tokens declared in the target table.
+        # shellcheck disable=SC2086
         "$cc" -shared -Wl,--no-undefined,--gc-sections,-z,max-page-size=16384,-soname,libfuju_terminal.so \
             -Wl,--version-script="$build/exports.map" -Wl,--whole-archive "$out/$lib" -Wl,--no-whole-archive \
             $args -o "$out/libfuju_terminal.so"
-        "$bin/llvm-strip" --strip-unneeded "$out/libfuju_terminal.so" ;;
+        "$bin/llvm-strip" --strip-unneeded "$out/libfuju_terminal.so"
+        # Only arm64 also targets the static linux-bionic runtime.
+        if [ "$arch" = x86_64 ]; then rm "$out/$lib"; fi ;;
 esac

@@ -4,6 +4,28 @@ using System.Runtime.InteropServices;
 
 namespace Fuju.Terminal;
 
+internal enum PtyReady
+{
+    Read = 1,
+    Write = 2,
+}
+
+internal enum PtyTransfer
+{
+    Complete = 0,
+    Retry = 1,
+    Error = 2,
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct PtySize
+{
+    internal ushort Columns;
+    internal ushort Rows;
+    internal ushort PixelWidth;
+    internal ushort PixelHeight;
+}
+
 internal enum EngineEvent
 {
     Writeback = 0,
@@ -24,6 +46,30 @@ internal enum EngineEvent
     Progress = 15,
     Resize = 16,
     ProgramStatus = 17,
+}
+
+internal enum EngineProgress
+{
+    Remove = 0,
+    Set = 1,
+    Error = 2,
+    Indeterminate = 3,
+    Pause = 4,
+}
+
+internal enum EnginePrompt
+{
+    Primary = 0,
+    Right = 1,
+    Continuation = 2,
+    Secondary = 3,
+}
+
+internal enum EngineClipboard
+{
+    Standard = 0,
+    Selection = 1,
+    Primary = 2,
 }
 
 internal enum EngineKey
@@ -374,7 +420,6 @@ internal static unsafe partial class EngineNative
 {
     private const string Module = "fuju_terminal";
 
-    internal const int NoAnimation = -1;
     internal const int Success = 0;
     internal const int OutOfMemory = -1;
     internal const int OutOfSpace = -3;
@@ -396,10 +441,19 @@ internal static unsafe partial class EngineNative
     internal const uint StyleMask = 255;
 
     [StructLayout(LayoutKind.Sequential)]
+    internal struct GridInfo
+    {
+        internal int Columns;
+        internal int History;
+        internal int X;
+        internal int Y;
+        internal int PendingWrap;
+        internal int Alternate;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct Row
     {
-        internal ulong Id;
-        internal ulong Serial;
         internal int Y;
         internal int Wrap;
         internal int Continuation;
@@ -431,10 +485,50 @@ internal static unsafe partial class EngineNative
         internal EngineCursorShape Shape;
         internal int Tail;
         internal int Password;
+        internal int Animated;
+        internal uint PaletteOverrides;
+        internal int ForegroundOverride;
+        internal int BackgroundOverride;
+        internal int CursorOverride;
+        internal int Padding;
     }
 
     internal static nint Callback(
         delegate* unmanaged<nint, EngineEvent, int, int, byte*, nuint, byte*, nuint, nint, int> callback) => (nint)callback;
+
+    [LibraryImport(Module, EntryPoint = "fuju_pty_available")]
+    internal static partial int PtyAvailable();
+
+    [LibraryImport(Module, EntryPoint = "fuju_pty_executable", StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int PtyExecutable(string path);
+
+    [LibraryImport(Module, EntryPoint = "fuju_pty_start", StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int PtyStart(string path, nint* argv, nint* env, string cwd, PtySize* size, out int master,
+        out int wake_read, out int wake_write, out int child);
+
+    [LibraryImport(Module, EntryPoint = "fuju_pty_resize")]
+    internal static partial int PtyResize(int fd, PtySize* size);
+
+    [LibraryImport(Module, EntryPoint = "fuju_pty_transfer")]
+    internal static partial PtyTransfer PtyTransfer(int fd, byte* data, int count, int writing, out int result);
+
+    [LibraryImport(Module, EntryPoint = "fuju_pty_poll")]
+    internal static partial int PtyPoll(int fd, int wake, int interests);
+
+    [LibraryImport(Module, EntryPoint = "fuju_pty_wake")]
+    internal static partial void PtyWake(int fd);
+
+    [LibraryImport(Module, EntryPoint = "fuju_pty_wait")]
+    internal static partial int PtyWait(int pid);
+
+    [LibraryImport(Module, EntryPoint = "fuju_pty_reap")]
+    internal static partial void PtyReap(int pid);
+
+    [LibraryImport(Module, EntryPoint = "fuju_pty_stop")]
+    internal static partial void PtyStop(int pid, int force);
+
+    [LibraryImport(Module, EntryPoint = "fuju_pty_close")]
+    internal static partial void PtyClose(int fd, int wake_read, int wake_write);
 
     [LibraryImport(Module, EntryPoint = "fuju_vt_clipboard_reply")]
     internal static partial void Reply(nint request, byte* data, nuint length);
@@ -449,8 +543,23 @@ internal static unsafe partial class EngineNative
     internal static partial int New(out nint engine, nint callback, nint context, ushort cols, ushort rows, uint width,
         uint height, nuint lines, nuint bytes, ulong images);
 
+    [LibraryImport(Module, EntryPoint = "fuju_vt_grid")]
+    internal static partial int Grid(nint engine, out GridInfo grid);
+
     [LibraryImport(Module, EntryPoint = "fuju_vt_write")]
-    internal static partial void Write(nint engine, byte* data, nuint length);
+    internal static partial int Write(nint engine, byte* data, nuint length, out nuint consumed, out GridInfo grid);
+
+    [LibraryImport(Module, EntryPoint = "fuju_vt_track")]
+    internal static partial int Track(nint engine, ushort x, int y, out nint pin);
+
+    [LibraryImport(Module, EntryPoint = "fuju_vt_locate")]
+    internal static partial int Locate(nint pin, out int x, out int y);
+
+    [LibraryImport(Module, EntryPoint = "fuju_vt_untrack")]
+    internal static partial void Untrack(nint pin);
+
+    [LibraryImport(Module, EntryPoint = "fuju_vt_pull_history")]
+    internal static partial int PullHistory(nint engine, int enabled);
 
     [LibraryImport(Module, EntryPoint = "fuju_vt_reset")]
     internal static partial void Reset(nint engine);
@@ -459,7 +568,7 @@ internal static unsafe partial class EngineNative
     internal static partial int Mode(nint engine, ushort number, int ansi);
 
     [LibraryImport(Module, EntryPoint = "fuju_vt_colors")]
-    internal static partial int Colors(nint engine, uint fg, uint bg, uint cursor, int dark, uint* palette);
+    internal static partial int Colors(nint engine, uint fg, uint bg, uint cursor, int dark, uint* palette, int count);
 
     [LibraryImport(Module, EntryPoint = "fuju_vt_capture")]
     internal static partial int Capture(nint engine, int offset, ulong now, int full, int force, out Frame* frame);

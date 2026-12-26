@@ -1,7 +1,8 @@
 # Building fuju_terminal
 
 Run from the repository root with Zig 0.17.1, Python 3.9 or newer, a POSIX
-shell, curl, tar, patch and sha256sum or shasum. The first build downloads the
+shell, curl, tar, patch and sha256sum or shasum. For non-browser targets also put
+LLVM 19's `llvm-nm` and `llvm-objcopy` on PATH (the -19 names also work). The first build downloads the
 source and the Zig packages.
 For example, on Linux x64 run
 
@@ -28,12 +29,14 @@ the module name `fuju_terminal`. Ship `THIRD-PARTY-NOTICES.txt` with it.
 The archive is `libfuju_terminal.a`, `fuju_terminal.lib` on Windows or
 `fuju_terminal.a` on the web. Linux and macOS include `native/pty.c`. On Linux,
 Zig's Darwin headers suffice to compile the macOS archive. On macOS, the build
-uses the SDK headers through `xcrun`. macOS provides `forkpty` in libSystem.
+uses the SDK headers through `xcrun`. The Unix bridge opens the PTY with close-on-exec,
+creates the child session and reports terminal setup and execution errors through a pipe.
 To link and run a Fuju app on a Mac, use [macOS 27 and Xcode 27](../docs/building.md#build-and-test-on-a-desktop).
 
 Set `NDK` or `ANDROID_NDK_HOME` to the versioned NDK directory. Android builds
 also link `libfuju_terminal.so` with 16 KiB load alignment for APKs. The
-linux-bionic Native AOT link uses the Android arm64 archive.
+linux-bionic Native AOT link uses the Android arm64 archive. The x64 package needs
+only the shared object and its argument file.
 
 ## Source and build choices
 
@@ -48,14 +51,20 @@ Each native build checks the committed `EngineNative.g.cs`. After editing the
 bridge ABI or updating Ghostty, run `sh native/build.sh --generate` and commit
 the result. `bindings.py` uses Zig's Clang and the Python standard library to
 read the exported functions, callback, records and constants from `terminal.c`
-and the pinned headers. Normal .NET builds use the checked-in bindings directly.
+and the pinned headers. `pty_api.h` defines the PTY imports, dimensions and transfer
+results as well as the stubs for the untrimmed WebAssembly import table. Normal .NET
+builds use the checked-in bindings directly.
 
 The patch selects the static library without configuring app and test targets.
-The build disables optional C++ SIMD dependencies. Wuffs uses its portable
+The patch exposes explicit colour override flags and moves external grid references
+with inserted and deleted lines. The bridge stops at OSC boundaries reported by
+Ghostty so session markers refer to the correct cursor. Position queries do not
+consume render state. The build disables optional C++ SIMD dependencies. Wuffs uses its portable
 implementation and Ghostty's minimal C headers, with the Windows byte-swap
 declarations. The host supplies calloc and free. Ghostty's hidden fallback
 definitions would intercept allocation by the bridge. Windows system libraries
-are passed at final link time.
+are passed at final link time. The build prefixes Wuffs
+symbols in the decoder and its callers to isolate other static copies.
 
 Kitty images use the bundled Wuffs decoder. Only direct data is enabled.
 On the web the caller supplies animation time, so the build enables Kitty on

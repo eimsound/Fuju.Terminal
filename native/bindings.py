@@ -9,7 +9,7 @@ sys.stdout.reconfigure(newline="\n")
 
 # Use one target on every host. Pointer and size_t fields stay native-sized in C#.
 cc = ["zig", "cc", "-target", "x86_64-linux-gnu", "-std=c11", "-E", "-I", sys.argv[1]]
-source = '#include "terminal.c"\n'
+source = '#include "pty_api.h"\n#include "terminal.c"\n'
 macros = subprocess.check_output(cc + ["-dM", "terminal.c"], text=True)
 
 # Expose the flag macros as enum constants so Clang evaluates their expressions too.
@@ -32,7 +32,7 @@ def members(name, kind):
     node = named[name]
     if node["kind"] == "TypedefDecl":
         node = by_id[node["inner"][0]["decl"]["id"]]
-    return [field for field in node["inner"] if field["kind"] == kind]
+    return [field for field in node.get("inner", []) if field["kind"] == kind]
 
 
 def pascal(name):
@@ -63,6 +63,9 @@ aliases = {
     "FOUR": "WheelUp", "FIVE": "WheelDown", "SIX": "WheelLeft", "SEVEN": "WheelRight",
 }
 types = {
+    "GridInfo *": "out GridInfo", "int32_t *": "out int",
+    "GhosttyTrackedGridRef *": "out nint", "GhosttyTrackedGridRef": "nint",
+    "PtySize *": "PtySize*", "int *": "out int", "char *const *": "nint*",
     "void": "void", "float": "float", "int": "int", "int32_t": "int",
     "uint16_t": "ushort", "uint32_t": "uint", "uint64_t": "ulong", "size_t": "nuint",
     "void *": "nint", "GhosttyClipboardRead *": "nint", "Engine *": "nint",
@@ -113,7 +116,13 @@ using System.Runtime.InteropServices;
 
 namespace Fuju.Terminal;
 """)
+enum("PtyReady", "PtyReady", "PTY_READY_")
+enum("PtyTransfer", "PtyTransfer", "PTY_TRANSFER_")
+record("PtySize", "PtySize")
 enum("EngineEvent", "EngineEvent", "EVENT_")
+enum("GhosttyTerminalProgressState", "EngineProgress", "GHOSTTY_TERMINAL_PROGRESS_STATE_")
+enum("GhosttySemanticPromptPromptKind", "EnginePrompt", "GHOSTTY_SEMANTIC_PROMPT_PROMPT_")
+enum("GhosttyClipboardLocation", "EngineClipboard", "GHOSTTY_CLIPBOARD_LOCATION_")
 enum("GhosttyKey", "EngineKey", "GHOSTTY_KEY_")
 enum("GhosttyKeyAction", "EngineKeyAction", "GHOSTTY_KEY_ACTION_")
 enum("GhosttyMouseAction", "EngineMouseAction", "GHOSTTY_MOUSE_ACTION_")
@@ -142,6 +151,7 @@ mask = 0
 for _, value in constants("STYLE_FLAG"):
     mask |= value
 print(f"    internal const uint StyleMask = {mask};\n")
+record("GridInfo", "GridInfo", "    ")
 record("Row", "Row", "    ")
 record("Frame", "Frame", "    ")
 
@@ -155,14 +165,20 @@ print("        delegate* unmanaged<" + ", ".join(signature) + "> callback) => (n
 
 for function in nodes:
     entry = function.get("name", "")
-    if function["kind"] != "FunctionDecl" or not entry.startswith("fuju_vt_"):
+    if function["kind"] != "FunctionDecl" or not entry.startswith(("fuju_vt_", "fuju_pty_")):
         continue
-    name = {"fuju_vt_clipboard_reply": "Reply", "fuju_vt_safe": "IsSafe"}.get(entry, pascal(entry.removeprefix("fuju_vt_")))
+    name = {"fuju_vt_clipboard_reply": "Reply", "fuju_vt_safe": "IsSafe"}.get(entry, pascal(entry.removeprefix("fuju_vt_").removeprefix("fuju_")))
     result = managed(function["type"]["qualType"].split(" (")[0])
+    marshalling = ""
     args = []
     for param in members(entry, "ParmVarDecl"):
         label = param["name"]
-        t = managed(param["type"]["qualType"])
+        native_type = param["type"]["qualType"]
+        if native_type == "const char *" and entry.startswith("fuju_pty_"):
+            t = "string"
+            marshalling = ", StringMarshalling = StringMarshalling.Utf8"
+        else:
+            t = managed(native_type)
         # Preserve the names used by managed callers, including named arguments.
         label = {"e": "engine", "r": "request", "info": "image", "buf": "data",
                  "foreground": "fg", "background": "bg"}.get(label, label)
@@ -173,12 +189,12 @@ for function in nodes:
         if label == "bytes" and t == "byte*":
             label = "data"
         args.append(t + " " + label)
-    print(f'    [LibraryImport(Module, EntryPoint = "{entry}")]')
+    print(f'    [LibraryImport(Module, EntryPoint = "{entry}"{marshalling})]')
     line = f"    internal static partial {result} {name}("
     for arg in args:
         if len(line) + len(arg) > 118:
             print(line.rstrip())
             line = "        "
         line += arg + ", "
-    print(line[:-2] + ");\n")
+    print(line.removesuffix(", ") + ");\n")
 print("}")
