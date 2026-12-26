@@ -1,0 +1,199 @@
+using Fuju.Animation;
+using Fuju.Graphics;
+
+namespace Fuju.Terminal;
+
+public sealed partial class TerminalNode : IAnimator
+{
+    // Ours: a little over half a second per cursor phase.
+    private static readonly TimeSpan BlinkInterval = TimeSpan.FromMilliseconds(530);
+    private TimeSpan _animationAt, _blinkAt, _semanticsAt;
+    private bool _lit = true;
+    private bool Focused => IsFocused && WindowHost?.IsFocused == true;
+
+    private void UpdateTimers()
+    {
+        var now = WindowHost!.Clock.Now;
+        _animationAt = default;
+        if (Frame.NextAnimationMs is { } next)
+        {
+            ulong ticks = (ulong)Environment.TickCount64;
+            // Source: the absolute deadline from the Kitty animation clock.
+            _animationAt = now + TimeSpan.FromMilliseconds(next <= ticks ? 1 : Math.Min(next - ticks, 86_400_000));
+        }
+        if (_semanticsAt == default && _accessible != null)
+            // Ours: expose at most ten viewport changes per second during a burst.
+            _semanticsAt = now + TimeSpan.FromMilliseconds(100);
+        Schedule();
+    }
+
+    private void ResetBlink()
+    {
+        _overlay.InvalidatePaint();
+        if (!_lit)
+            ToggleBlink();
+        _blinkAt = default;
+        if (_view != null)
+            Schedule();
+    }
+
+    private void ToggleBlink()
+    {
+        _lit = !_lit;
+        _overlay.InvalidatePaint();
+        foreach (RowNode row in _text.Children)
+            if (row.Blinks)
+                row.InvalidatePaint();
+    }
+
+    private void Schedule()
+    {
+        var host = WindowHost!;
+        bool blink = Focused && Frame.Cursor.Visible && (_blink ?? Frame.Cursor.Blink);
+        if (!blink)
+            foreach (RowNode row in _text.Children)
+                if (row.Blinks)
+                {
+                    blink = true;
+                    break;
+                }
+
+        if (blink && !host.Clock.ReducesMotion)
+        {
+            if (_blinkAt == default)
+                _blinkAt = host.Clock.Now + BlinkInterval;
+        }
+        else
+        {
+            _blinkAt = default;
+            if (!_lit)
+                ToggleBlink();
+        }
+
+        var due = _blinkAt;
+        if (_animationAt != default && !host.Clock.ReducesMotion && (due == default || _animationAt < due))
+            due = _animationAt;
+        if (_semanticsAt != default && (due == default || _semanticsAt < due))
+            due = _semanticsAt;
+        if (due != default)
+            host.WakeAt(this, due);
+        else
+            host.CancelWake(this);
+    }
+
+    bool IAnimator.Tick(TimeSpan now, bool reduceMotion)
+    {
+        if (_view == null)
+            return false;
+        if (_blinkAt != default && now >= _blinkAt)
+        {
+            _blinkAt = default;
+            ToggleBlink();
+        }
+        if (_semanticsAt != default && now >= _semanticsAt)
+        {
+            _semanticsAt = default;
+            UpdateSemantics();
+        }
+        if (_animationAt != default && now >= _animationAt && !reduceMotion)
+        {
+            _animationAt = default;
+            Refresh();
+        }
+        Schedule();
+        return false;
+    }
+
+    private void StopTimers()
+    {
+        WindowHost!.CancelWake(this);
+        WindowHost.Clock.Remove(this);
+        _blinkAt = _animationAt = _semanticsAt = default;
+        _lit = true;
+    }
+
+    private Rect CursorCell
+    {
+        get
+        {
+            if (_view == null)
+                return default;
+            var cursor = Frame.Cursor;
+            int x = Math.Max(0, cursor.X - (cursor.WideTail ? 1 : 0));
+            bool wide = (uint)cursor.Y < Frame.Rows.Length && (uint)x < Frame.Columns &&
+                Frame.Rows[cursor.Y].Cells[x].Width == EngineWidth.Wide;
+            return new Rect(x * _width, cursor.Y * _height, wide ? 2 * _width : _width, _height);
+        }
+    }
+
+    private sealed class Overlay(TerminalNode owner) : Node
+    {
+        protected override void PaintContent(PaintContext context)
+        {
+            Highlight(context, owner._match, context.Theme.Get(TerminalTheme.Search).WithAlpha(0.48f));
+            Highlight(context, owner.Selection, context.Theme.Get(TerminalTheme.Selection).WithAlpha(0.4f));
+            var cursor = owner.Frame.Cursor;
+            var cell = owner.CursorCell;
+            float pixel = 1 / owner._scale;
+            var color = cursor.Color == 0 ? context.Theme.Get(TerminalTheme.Cursor) : Color.Argb(cursor.Color);
+            if (owner._composition.Length > 0)
+            {
+                owner.Shape(WindowHost!.TextSystem, owner._composition, 0);
+                float width = owner._buffer.RunWidths[0];
+                context.FillRect(new Rect(cell.X, cell.Y, width, cell.Height), context.Theme.Get(TerminalTheme.Background));
+                context.DrawGlyphs(owner._buffer.Glyphs, new Point(cell.X, cell.Y + owner._baseline), owner._font.Size, context.Foreground);
+                context.FillRect(new Rect(cell.X, cell.Bottom - pixel, width, pixel), color);
+                context.FillRect(new Rect(cell.X + owner._imeX, cell.Y, Math.Max(pixel, owner._imeWidth), cell.Height),
+                    color.WithAlpha(0.5f));
+                return;
+            }
+            if (!cursor.Visible || (owner.Focused && !owner._lit && (owner._blink ?? cursor.Blink)))
+                return;
+            var shape = !owner.Focused ? TerminalCursorShape.Hollow : owner._shape;
+            if (shape == TerminalCursorShape.Automatic)
+                shape = cursor.Shape switch
+                {
+                    EngineCursorShape.Bar => TerminalCursorShape.Bar,
+                    EngineCursorShape.Underline => TerminalCursorShape.Underline,
+                    EngineCursorShape.Hollow => TerminalCursorShape.Hollow,
+                    _ => TerminalCursorShape.Block
+                };
+            switch (shape)
+            {
+                case TerminalCursorShape.Bar:
+                    context.FillRect(new Rect(cell.X, cell.Y, 2 * pixel, cell.Height), color);
+                    break;
+                case TerminalCursorShape.Underline:
+                    context.FillRect(new Rect(cell.X, cell.Bottom - 2 * pixel, cell.Width, 2 * pixel), color);
+                    break;
+                case TerminalCursorShape.Hollow:
+                    context.FillQuad(cell, default, color, new Edges(pixel, pixel, pixel, pixel), default);
+                    break;
+                default:
+                    context.FillRect(cell, color.WithAlpha(0.55f));
+                    break;
+            }
+        }
+
+        private void Highlight(PaintContext context, TerminalSelection? selection, Color tint)
+        {
+            if (selection == null)
+                return;
+            var a = selection.Start;
+            var b = selection.End;
+            if (a.Row > b.Row || (a.Row == b.Row && a.Column > b.Column))
+                (a, b) = (b, a);
+            var frame = owner.Frame;
+            int last = Math.Min(b.Row - frame.Top, frame.Rows.Length - 1);
+            for (int y = Math.Max(0, a.Row - frame.Top); y <= last; y++)
+            {
+                int left = selection.Rectangle ? Math.Min(a.Column, b.Column) : y + frame.Top == a.Row ? a.Column : 0;
+                int right = selection.Rectangle ? Math.Max(a.Column, b.Column) : y + frame.Top == b.Row ? b.Column : frame.Columns - 1;
+                var cells = frame.Rows[y].Cells;
+                if ((uint)left < cells.Length && cells[left].Width == EngineWidth.SpacerTail) left--;
+                if ((uint)right < cells.Length && cells[right].Width == EngineWidth.Wide) right++;
+                context.FillRect(new Rect(left * owner._width, y * owner._height, (right - left + 1) * owner._width, owner._height), tint);
+            }
+        }
+    }
+}

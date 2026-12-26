@@ -1,0 +1,157 @@
+using Fuju.Graphics;
+
+namespace Fuju.Terminal;
+
+public sealed partial class TerminalNode
+{
+    private const int PixelBudget = 64 << 20;
+    private readonly Dictionary<uint, Texture> _textures = [];
+    private EnginePlacement[] _placements = [];
+    private int _placementCount;
+    private ulong _generation;
+    private int _imageTop;
+    private byte[] _pixels = [];
+
+    private sealed class Texture(Bitmap bitmap, ulong generation)
+    {
+        internal readonly Bitmap Bitmap = bitmap;
+        internal ulong Generation = generation;
+        internal bool Visible;
+    }
+
+    private void ClearImages()
+    {
+        foreach (var texture in _textures.Values)
+            texture.Bitmap.Dispose();
+        _textures.Clear();
+        _placements = [];
+        _pixels = [];
+        _placementCount = 0;
+    }
+
+    private void UpdateImages()
+    {
+        var images = Frame.Images;
+        if (_placementCount == 0 && images.IsEmpty)
+            return;
+        if (_generation == Frame.PlacementsGeneration && _imageTop == Frame.Top && images.Length == _placementCount)
+        {
+            bool current = true;
+            foreach (ref readonly var p in images)
+                if (!_textures.TryGetValue(p.ImageId, out var cached) || cached.Generation != p.Generation)
+                {
+                    current = false;
+                    break;
+                }
+            if (current)
+                return;
+        }
+
+        _generation = Frame.PlacementsGeneration;
+        _imageTop = Frame.Top;
+        _placementCount = images.Length;
+        if (_placements.Length < images.Length)
+            _placements = new EnginePlacement[images.Length];
+        var sorted = _placements.AsSpan(0, images.Length);
+        images.CopyTo(sorted);
+        sorted.Sort(static (a, b) => a.Z != b.Z ? a.Z.CompareTo(b.Z) : a.ImageId.CompareTo(b.ImageId));
+
+        foreach (var texture in _textures.Values)
+            texture.Visible = false;
+        int available = PixelBudget;
+        foreach (ref readonly var p in sorted)
+        {
+            _textures.TryGetValue(p.ImageId, out var texture);
+            if (texture?.Visible == true)
+                continue;
+            if (texture?.Generation != p.Generation)
+            {
+                if (!LoadPixels(p, available, out int width, out int height))
+                    continue;
+                var bytes = _pixels.AsSpan(0, width * height * 4);
+                if (texture != null && texture.Bitmap.Width == width && texture.Bitmap.Height == height)
+                {
+                    texture.Bitmap.Update(bytes);
+                    texture.Generation = p.Generation;
+                }
+                else
+                {
+                    texture?.Bitmap.Dispose();
+                    _textures[p.ImageId] = texture = new(new Bitmap(width, height, bytes), p.Generation);
+                }
+            }
+            int size = texture.Bitmap.Pixels.Length;
+            if (size <= available)
+            {
+                available -= size;
+                texture.Visible = true;
+            }
+        }
+        foreach (var pair in _textures)
+            if (!pair.Value.Visible)
+            {
+                pair.Value.Bitmap.Dispose();
+                _textures.Remove(pair.Key);
+            }
+
+        foreach (Node child in Children)
+            if (child is ImagePlane)
+                child.InvalidatePaint();
+    }
+
+    // Ghostty stores decoded samples. Expand in reverse so the same scratch
+    // array can hold a short source and its premultiplied RGBA result.
+    private bool LoadPixels(in EnginePlacement placement, int available, out int width, out int height)
+    {
+        width = height = 0;
+        bool copied = _view!.CopyPixels(placement, _pixels, out var image);
+        int channels = image.Format switch
+        {
+            EnginePixelFormat.Gray => 1,
+            EnginePixelFormat.GrayAlpha => 2,
+            EnginePixelFormat.Rgb => 3,
+            EnginePixelFormat.Rgba => 4,
+            _ => 0
+        };
+        ulong count = (ulong)image.Width * image.Height;
+        if (channels == 0 || count == 0 || count > (uint)available / 4 || image.ByteCount != (int)count * channels)
+            return false;
+        width = (int)image.Width;
+        height = (int)image.Height;
+        if (_pixels.Length < (int)count * 4)
+            Array.Resize(ref _pixels, (int)count * 4);
+        if (!copied && !_view.CopyPixels(placement, _pixels, out _))
+            return false;
+        for (int i = (int)count - 1; i >= 0; i--)
+        {
+            int src = i * channels;
+            int alpha = channels is 2 or 4 ? _pixels[src + channels - 1] : 255;
+            int r = _pixels[src], g = channels > 2 ? _pixels[src + 1] : r, b = channels > 2 ? _pixels[src + 2] : r;
+            _pixels[4 * i] = (byte)((r * alpha + 127) / 255);
+            _pixels[4 * i + 1] = (byte)((g * alpha + 127) / 255);
+            _pixels[4 * i + 2] = (byte)((b * alpha + 127) / 255);
+            _pixels[4 * i + 3] = (byte)alpha;
+        }
+        return true;
+    }
+
+    private sealed class ImagePlane(TerminalNode owner, EngineLayer layer) : Node
+    {
+        protected override void PaintContent(PaintContext context)
+        {
+            float sx = owner._width / owner._cellWidth, sy = owner._height / owner._cellHeight;
+            foreach (ref readonly var p in owner._placements.AsSpan(0, owner._placementCount))
+            {
+                var plane = p.Z < -(1 << 30) ? EngineLayer.BelowBackground :
+                    p.Z < 0 ? EngineLayer.BelowText : EngineLayer.AboveText;
+                if (plane != layer || !owner._textures.TryGetValue(p.ImageId, out var texture))
+                    continue;
+                // Virtual placements already describe a cropped run of U+10EEEE cells.
+                var source = new Rect(p.SourceX, p.SourceY, p.SourceWidth, p.SourceHeight);
+                var bounds = new Rect(p.Column * owner._width + p.OffsetX * sx,
+                    p.Row * owner._height + p.OffsetY * sy, p.Width * sx, p.Height * sy);
+                context.DrawImage(texture.Bitmap, source, bounds, default, Color.White);
+            }
+        }
+    }
+}

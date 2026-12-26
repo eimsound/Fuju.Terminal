@@ -20,6 +20,7 @@ public sealed partial class TerminalNode : Node
 
     private TerminalSession.Attachment? _view;
     private Inbox<bool>? _inbox;
+    private TerminalSelection? _selection;
     private bool _readOnly, _copyOnSelect;
     private Func<KeyEvent, bool>? _reserve;
     private Action<string>? _link;
@@ -31,7 +32,19 @@ public sealed partial class TerminalNode : Node
     {
         ArgumentNullException.ThrowIfNull(session);
         Session = session;
+        _backgrounds = new(this, true);
+        _text = new(this, false);
+        _overlay = new(this);
+        AddChild(new ImagePlane(this, EngineLayer.BelowBackground));
+        AddChild(_backgrounds);
+        AddChild(new ImagePlane(this, EngineLayer.BelowText));
+        AddChild(_text);
+        AddChild(new ImagePlane(this, EngineLayer.AboveText));
+        AddChild(_overlay);
         this.Style(s_style).Clip().Focusable().AccessibleName("Terminal");
+        foreach (var child in Children)
+            child.Clip();
+        ConfigureInput();
     }
 
     /// <summary>The host-owned terminal displayed here.</summary>
@@ -41,6 +54,8 @@ public sealed partial class TerminalNode : Node
     public TerminalNode ReadOnly(bool value = true)
     {
         _readOnly = value;
+        if (_view != null)
+            ReportFocus(Focused);
         InvalidateSemantics();
         return this;
     }
@@ -71,7 +86,7 @@ public sealed partial class TerminalNode : Node
     {
         _shape = shape;
         _blink = blink;
-        InvalidatePaint();
+        ResetBlink();
         return this;
     }
 
@@ -87,7 +102,7 @@ public sealed partial class TerminalNode : Node
     /// <summary>Selection in absolute buffer coordinates, or null to clear it.</summary>
     public TerminalSelection? Selection
     {
-        get => _view?.Selection;
+        get => _selection;
         set
         {
             if (_view is not { } view)
@@ -95,7 +110,8 @@ public sealed partial class TerminalNode : Node
             if (value != null && (!Contains(value.Start) || !Contains(value.End)))
                 throw new ArgumentOutOfRangeException(nameof(value));
             view.Selection = value;
-            InvalidatePaint();
+            _selection = view.Selection;
+            _overlay.InvalidatePaint();
             InvalidateSemantics();
 
             bool Contains(TerminalPoint point) => (uint)point.Column < view.Frame.Columns &&
@@ -129,21 +145,27 @@ public sealed partial class TerminalNode : Node
     {
         var inbox = _inbox = new Inbox<bool>(_ => Refresh());
         _view = Session.Attach(() => inbox.Send(true));
+        _backgrounds.SetCount(0);
+        _text.SetCount(0);
+        MountInput();
         Refresh();
     }
 
     /// <inheritdoc/>
     protected override void OnUnmount()
     {
+        UnmountInput();
+        StopTimers();
+        ClearImages();
+        _measured = default;
+        _accessible = null;
+        _selection = null;
+        _match = null;
+        _query = "";
+        _wheelX = _wheelY = 0;
         _inbox?.Dispose();
         _inbox = null;
         _view?.Dispose();
         _view = null;
-    }
-
-    private void Refresh(int? offset = null)
-    {
-        if (_view?.Capture(offset) == true)
-            InvalidatePaint();
     }
 }

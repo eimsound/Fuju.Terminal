@@ -20,7 +20,7 @@ public static class TerminalTheme
     /// <summary>Search result tint.</summary>
     public static readonly ColorToken Search = ColorToken.DefineAlias(ThemeColors.Caution);
 
-    // The engine snapshot resolves palette indices to opaque colours.
+    // Preserve application palette changes by comparing indexed colours with their engine defaults.
     internal static ReadOnlySpan<uint> Defaults =>
     [
         0xFF1D1F21, 0xFFCC6666, 0xFFB5BD68, 0xFFF0C674, 0xFF81A2BE, 0xFFB294BB, 0xFF8ABEB7, 0xFFC5C8C6,

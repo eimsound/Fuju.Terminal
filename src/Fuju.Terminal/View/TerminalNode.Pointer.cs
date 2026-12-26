@@ -1,0 +1,153 @@
+using System.Text;
+using Fuju.Input;
+using Fuju.Platform;
+
+namespace Fuju.Terminal;
+
+public sealed partial class TerminalNode
+{
+    private uint _pointerId;
+    private TerminalPoint _anchor;
+    private EngineButton _button;
+    private bool _rectangle;
+    private float _wheelX, _wheelY;
+
+    private TerminalPoint CellAt(Point local) => new(
+        Math.Clamp((int)((local.X - _origin.X) / _width), 0, Frame.Columns - 1),
+        Frame.Top + Math.Clamp((int)((local.Y - _origin.Y) / _height), 0, Frame.Rows.Length - 1));
+
+    private bool ReportsMouse(KeyModifiers mods) =>
+        CanWrite && Frame.MouseTracking && ScrollOffset == 0 && (mods & KeyModifiers.Shift) == 0;
+
+    private void Mouse(EngineMouseAction action, EngineButton button, Point local, KeyModifiers mods)
+    {
+        if (!CanWrite)
+            return;
+        _ = Session.MouseAsync(action, button,
+            Math.Max(0, (local.X - _origin.X) * _cellWidth / _width), Math.Max(0, (local.Y - _origin.Y) * _cellHeight / _height),
+            mods, action == EngineMouseAction.Motion && button != EngineButton.None);
+    }
+
+    private void Press(PointerEventArgs args)
+    {
+        if (Frame.Columns == 0)
+            return;
+        Focus();
+        var point = CellAt(args.Position);
+        if (args.Button == PointerButton.Primary && (args.Modifiers & (KeyModifiers.Control | KeyModifiers.Meta)) != 0 &&
+            args.Position.X >= _origin.X && args.Position.X < _origin.X + Frame.Columns * _width &&
+            args.Position.Y >= _origin.Y && args.Position.Y < _origin.Y + Frame.Rows.Length * _height &&
+            _link != null && _view!.Hyperlink(point.Column, point.Row) is { } target)
+        {
+            args.Handled = true;
+            _link(target);
+            return;
+        }
+        if (ReportsMouse(args.Modifiers))
+        {
+            _button = args.Button switch
+            {
+                PointerButton.Secondary => EngineButton.Right,
+                PointerButton.Middle => EngineButton.Middle,
+                _ => EngineButton.Left
+            };
+            Mouse(EngineMouseAction.Press, _button, args.Position, args.Modifiers);
+        }
+        else if (args.Button == PointerButton.Primary)
+        {
+            _button = EngineButton.None;
+            _anchor = point;
+            _rectangle = (args.Modifiers & KeyModifiers.Alt) != 0;
+            Selection = args.ClickCount switch
+            {
+                >= 3 => new(new(0, point.Row), new(Frame.Columns - 1, point.Row)),
+                2 => Word(point),
+                _ => null
+            };
+        }
+        else
+            return;
+
+        _pointerId = args.Event.PointerId;
+        _observer!.Pressed = this;
+        args.Handled = true;
+    }
+
+    private TerminalSelection Word(TerminalPoint point)
+    {
+        var cells = Frame.Rows[point.Row - Frame.Top].Cells;
+        int left = point.Column;
+        if (left > 0 && cells[left].Width == EngineWidth.SpacerTail)
+            left--;
+        int right = left;
+        int kind = Kind(cells[left].Scalar);
+        while (left > 0 && (cells[left - 1].Width == EngineWidth.SpacerTail || Kind(cells[left - 1].Scalar) == kind))
+            left--;
+        while (right + 1 < cells.Length && (cells[right + 1].Width == EngineWidth.SpacerTail || Kind(cells[right + 1].Scalar) == kind))
+            right++;
+        return new(new(left, point.Row), new(right, point.Row));
+
+        static int Kind(uint code) => code is 0 or 32 ? 0 : code == '_' ||
+            (Rune.TryCreate(code, out var rune) && Rune.IsLetterOrDigit(rune)) ? 1 : 2;
+    }
+
+    private void Hover(PointerEventArgs args)
+    {
+        if (_observer?.Pressed == null && ReportsMouse(args.Modifiers) && _view!.Mode(1003))
+            Mouse(EngineMouseAction.Motion, EngineButton.None, args.Position, args.Modifiers);
+    }
+
+    private void Track(in PointerEvent e)
+    {
+        bool released = e.Kind is PointerEventKind.Up or PointerEventKind.Cancel;
+        if (!released && e.Kind != PointerEventKind.Move)
+            return;
+        if (released)
+            _observer!.Pressed = null;
+        if (!IsEffectivelyEnabled || Frame.Columns == 0)
+            return;
+        var point = PointFromWindow(e.Position);
+        if (_button != EngineButton.None)
+        {
+            Mouse(released ? EngineMouseAction.Release : EngineMouseAction.Motion, _button, point, e.Modifiers);
+            return;
+        }
+        if (e.Kind == PointerEventKind.Cancel)
+            return;
+        if (!released && (point.Y < _origin.Y || point.Y > _origin.Y + _viewport.Height))
+            ScrollBy(point.Y < _origin.Y ? 1 : -1);
+        var end = CellAt(point);
+        if (!_anchor.Equals(end) && _anchor.Column < Frame.Columns && _anchor.Row < Frame.History + Frame.Rows.Length)
+            Selection = new(_anchor, end, _rectangle);
+        if (released && _copyOnSelect && Selection != null)
+            _ = CopyAsync();
+    }
+
+    private void Scroll(ScrollEventArgs args)
+    {
+        if (Frame.Columns == 0)
+            return;
+        _wheelY += args.DeltaY / _height;
+        _wheelX += args.DeltaX / _width;
+        int vertical = Math.Clamp((int)_wheelY, -32, 32);
+        int horizontal = Math.Clamp((int)_wheelX, -32, 32);
+        _wheelY %= 1;
+        _wheelX %= 1;
+        if (ReportsMouse(args.Modifiers))
+        {
+            var local = PointFromWindow(args.Position);
+            for (int i = 0; i < Math.Abs(vertical); i++)
+                Mouse(EngineMouseAction.Press, vertical < 0 ? EngineButton.WheelUp : EngineButton.WheelDown, local, args.Modifiers);
+            for (int i = 0; i < Math.Abs(horizontal); i++)
+                Mouse(EngineMouseAction.Press, horizontal < 0 ? EngineButton.WheelLeft : EngineButton.WheelRight, local, args.Modifiers);
+        }
+        else if (Frame.Alternate && CanWrite && _view!.Mode(1007))
+        {
+            for (int i = 0; i < Math.Abs(vertical); i++)
+                _ = Session.SendKeyAsync(vertical < 0 ? KeyCode.ArrowUp : KeyCode.ArrowDown);
+        }
+        else if (vertical != 0)
+            ScrollBy(-vertical);
+        args.Handled = true;
+    }
+}
