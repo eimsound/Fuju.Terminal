@@ -174,7 +174,9 @@ marker as authorization to run a command or disclose data.
 
 The prompt count prevents the second wait from accepting the first prompt. Automatic shell integration
 tries startup hooks for known interactive shells. Set `ShellIntegration` to `ShellIntegrationMode.Off` to
-leave startup alone. Even when hooks are installed, the shell can override them. Keep a timeout and check
+leave startup alone. Injected hooks tag their markers with a per-launch token and the session ignores markers
+without it, including those from nested shells and remote hosts. Even when hooks are installed, the shell can
+override them. Keep a timeout and check
 `IntegrationConfidence` for observed markers. Command output covers retained rendered text up to the cursor,
 limited to the last 65,536 UTF-16 units. Check `Truncated` and allow for a missing exit code.
 

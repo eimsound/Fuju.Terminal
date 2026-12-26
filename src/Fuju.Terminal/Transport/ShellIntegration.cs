@@ -54,7 +54,10 @@ internal sealed class ShellIntegration : IDisposable
                         return [.. args, "-NoExit", "-Command",
                             ". ([ScriptBlock]::Create([IO.File]::ReadAllText(" + script + ")))"];
                     case "nu":
-                        return ["--execute", "$env.config.shell_integration.osc7 = true; $env.config.shell_integration.osc133 = true"];
+                        string path = Write("integration.nu", WithToken(Nu));
+                        if (path.Contains("'#", StringComparison.Ordinal))
+                            throw new IOException("The temporary directory cannot be quoted for nu.");
+                        return [.. args, "--execute", "source r#'" + path + "'#"];
                 }
             }
             catch (Exception e) when (mode == ShellIntegrationMode.Auto && e is IOException or UnauthorizedAccessException)
@@ -98,19 +101,23 @@ internal sealed class ShellIntegration : IDisposable
         _directory = null;
     }
 
-    // Encode bytes, not Unicode code points. Keep control characters and
-    // percent signs in the working directory out of the OSC framing.
+    // Percent-encode bytes, not Unicode code points, into __term_reply. Keeps control
+    // characters, semicolons and percent signs out of the OSC framing.
     private const string ReportDirectory = """
-        __term_cwd() {
-            local LC_ALL=C p="$PWD" c out='' i
+        __term_url() {
+            local LC_ALL=C p="$1" c i
+            __term_reply=''
             for ((i=0; i<${#p}; i++)); do
                 c=${p:$i:1}
                 case "$c" in
-                    [a-zA-Z0-9/._~-]) out+="$c" ;;
-                    *) printf -v c '%%%02X' "'$c"; out+="$c" ;;
+                    [a-zA-Z0-9/._~-]) __term_reply+="$c" ;;
+                    *) printf -v c '%%%02X' "'$c"; __term_reply+="$c" ;;
                 esac
             done
-            printf '\033]7;file://%s\007' "$out"
+        }
+        __term_cwd() {
+            __term_url "$PWD"
+            printf '\033]7;file://%s\007' "$__term_reply"
         }
         """;
 
@@ -132,7 +139,7 @@ internal sealed class ShellIntegration : IDisposable
             [[ $PS1 == *"$end" ]] || PS1+="$end"
         }
         __term_arm=''
-        if (( BASH_VERSINFO[0] > 4 || BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4 )); then
+        if (( BASH_VERSINFO[0] > 4 || BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4 )) && shopt -q promptvars; then
             # PS0 is expanded only before a command, including on Bash 4.4.
             # An empty substring lets the arithmetic update run in this shell.
             PS0+='\e]133;C;aid=__TERM_TOKEN__\a${__term_arm:0:$((__term_running=1,0))}'
@@ -149,6 +156,7 @@ internal sealed class ShellIntegration : IDisposable
         fi
         if (( BASH_VERSINFO[0] > 5 || BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1 )); then
             PROMPT_COMMAND=(__term_before_prompt "${PROMPT_COMMAND[@]}" __term_prompt)
+            if [[ $__term_arm ]]; then PROMPT_COMMAND+=(__term_ready=1); fi
         else
             PROMPT_COMMAND=$'__term_before_prompt\n'"${PROMPT_COMMAND-}"$'\n__term_prompt'"$__term_arm"
         fi
@@ -183,10 +191,21 @@ internal sealed class ShellIntegration : IDisposable
         }
         __term_preexec() {
             typeset -g __term_running=1
-            printf '\033]133;C;aid=__TERM_TOKEN__\007'
+            __term_url "$1"
+            printf '\033]133;C;cmdline_url=%s;aid=__TERM_TOKEN__\007' "$__term_reply"
         }
-        precmd_functions+=(__term_precmd)
-        preexec_functions+=(__term_preexec)
+        __term_install() {
+            precmd_functions+=(__term_precmd)
+            preexec_functions+=(__term_preexec)
+        }
+        # A scheduled event runs before the first prompt, after startup files
+        # that may assign the hook arrays, and after their precmd hooks.
+        if zmodload zsh/sched 2>/dev/null; then
+            __term_first() { __term_install; __term_precmd; }
+            sched +0 __term_first
+        else
+            __term_install
+        fi
         """;
 
     private const string Fish = """
@@ -197,7 +216,7 @@ internal sealed class ShellIntegration : IDisposable
             printf '\e]7;file://%s\a\e]133;A;aid=__TERM_TOKEN__\a%s\e]133;B;aid=__TERM_TOKEN__\a' "$path" "$text"
         end
         function __term_preexec --on-event fish_preexec
-            printf '\e]133;C;aid=__TERM_TOKEN__\a'
+            printf '\e]133;C;cmdline_url=%s;aid=__TERM_TOKEN__\a' (string escape --style=url -- $argv[1])
         end
         function __term_postexec --on-event fish_postexec
             printf '\e]133;D;%d;aid=__TERM_TOKEN__\a' $status
@@ -211,8 +230,11 @@ internal sealed class ShellIntegration : IDisposable
         if ($global:__termRead) {
             function global:PSConsoleHostReadLine {
                 $line = & $global:__termRead
-                $global:__termRunning = $true
-                [Console]::Write("`e]133;C;aid=__TERM_TOKEN__`a")
+                if (![string]::IsNullOrWhiteSpace($line)) {
+                    $global:__termRunning = $true
+                    $url = [Uri]::EscapeDataString($line)
+                    [Console]::Write("`e]133;C;cmdline_url=$url;aid=__TERM_TOKEN__`a")
+                }
                 return $line
             }
         }
@@ -234,5 +256,34 @@ internal sealed class ShellIntegration : IDisposable
             $text = & $global:__termPrompt
             return "$text`e]133;B;aid=__TERM_TOKEN__`a"
         }
+        """;
+
+    // Nushell's own OSC 133 markers cannot carry a token, so emit them from hooks.
+    private const string Nu = """
+        $env.config.shell_integration.osc7 = true
+        $env.config.shell_integration.osc133 = false
+        $env.__term_running = false
+        $env.config.hooks.pre_prompt = ($env.config.hooks.pre_prompt? | default [] | append {||
+            if $env.__term_running { print -n $"\e]133;D;($env.LAST_EXIT_CODE);aid=__TERM_TOKEN__\u{7}" }
+            $env.__term_running = false
+            print -n "\e]133;A;aid=__TERM_TOKEN__\u{7}"
+        })
+        $env.config.hooks.pre_execution = ($env.config.hooks.pre_execution? | default [] | append {||
+            let line = commandline
+            if ($line | str trim | is-empty) { return }
+            $env.__term_running = true
+            print -n $"\e]133;C;cmdline_url=($line | url encode --all);aid=__TERM_TOKEN__\u{7}"
+        })
+        def --env __term_indicator [name: string, fallback: string] {
+            let original = if $name in $env { $env | get $name } else { $fallback }
+            load-env { $name: {||
+                let text = if ($original | describe) starts-with 'closure' { do $original } else { $original }
+                $"($text)\e]133;B;aid=__TERM_TOKEN__\u{7}"
+            } }
+        }
+        __term_indicator PROMPT_INDICATOR '> '
+        __term_indicator PROMPT_INDICATOR_VI_INSERT ': '
+        __term_indicator PROMPT_INDICATOR_VI_NORMAL '> '
+        hide __term_indicator
         """;
 }

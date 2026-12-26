@@ -35,7 +35,7 @@ public sealed class ShellIntegrationTests
     [TestMethod]
     public void TokensStayOutOfShellCommandLines()
     {
-        foreach (string shell in OperatingSystem.IsWindows() ? new[] { "pwsh.exe" } : ["bash", "zsh", "fish", "pwsh"])
+        foreach (string shell in OperatingSystem.IsWindows() ? new[] { "pwsh.exe" } : ["bash", "zsh", "fish", "pwsh", "nu"])
         {
             using var integration = new ShellIntegration();
             string[] arguments = integration.Prepare(ShellIntegrationMode.Required, shell, [], []);
@@ -46,29 +46,58 @@ public sealed class ShellIntegrationTests
     }
 
     [TestMethod]
-    public async Task InteractiveStartupPreservesProfilesAndReportsCommandBoundaries()
+    [DataRow("bash")]
+    [DataRow("zsh")]
+    [DataRow("fish")]
+    [DataRow("pwsh")]
+    [DataRow("nu")]
+    public async Task InteractiveStartupPreservesProfilesAndReportsCommandBoundaries(string shell)
     {
         if (OperatingSystem.IsWindows())
         {
+            if (shell != "bash")
+                Assert.Inconclusive("Windows runs the cmd.exe check only.");
             // ConPTY consumes OSCs in its console host on some releases.
             await CheckWindowsShellAsync();
             return;
         }
 
-        await CheckShellAsync("/bin/bash", "bash");
-        await CheckForgedMarkersAsync("/bin/bash", "bash");
-        foreach (string shell in new[] { "zsh", "fish", "pwsh", "nu" })
+        string? path = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':')
+            .Select(dir => Path.Combine(dir, shell)).FirstOrDefault(File.Exists);
+        if (path == null)
+            Assert.Inconclusive($"{shell} is not installed.");
+        await CheckShellAsync(path, shell);
+        await CheckForgedMarkersAsync(path, shell);
+    }
+
+    [TestMethod]
+    public async Task BashReportsCommandsWithoutPromptExpansion()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Inconclusive("Bash integration runs on Unix only.");
+        var root = Directory.CreateTempSubdirectory();
+        try
         {
-            foreach (string dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':'))
+            File.WriteAllText(Path.Combine(root.FullName, ".bashrc"), "shopt -u promptvars\n");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var token = timeout.Token;
+            await using var session = TerminalSession.StartLocal(new()
             {
-                string path = Path.Combine(dir, shell);
-                if (!File.Exists(path))
-                    continue;
-                await CheckShellAsync(path, shell);
-                if (shell == "fish")
-                    await CheckForgedMarkersAsync(path, shell);
-                break;
+                FileName = "/bin/bash",
+                WorkingDirectory = root.FullName,
+                Environment = { ["HOME"] = root.FullName }
+            });
+            long prompt = await session.WaitForPromptAsync(cancellationToken: token);
+            foreach (var (command, code) in new[] { ("false", 1), ("true", 0) })
+            {
+                await session.SendTextAsync(command + "\r", token);
+                prompt = await session.WaitForPromptAsync(prompt, token);
+                Assert.AreEqual(code, session.Commands[^1].ExitCode, command);
             }
+        }
+        finally
+        {
+            root.Delete(true);
         }
     }
 
@@ -92,15 +121,43 @@ public sealed class ShellIntegrationTests
                 }
             });
             long first = await session.WaitForPromptAsync(cancellationToken: token);
-            string command = shell == "fish"
-                ? "printf '\\033]133;D;0\\007\\033]133;A\\007forged\\n'; false\r"
-                : "printf '\\033]133;D;0\\007\\033]133;A\\007forged\\n'; (exit 19)\r";
-            await session.SendTextAsync(command, token);
+            // Output forges markers without the token; external printf and sh behave alike in every shell.
+            string command = "printf '\\033]133;D;0\\007\\033]133;A\\007forged\\n'; sh -c 'exit 19'";
+            await session.SendTextAsync((shell == "nu" ? "^" + command : command) + "\r", token);
             long next = await session.WaitForPromptAsync(first, token);
             Assert.IsGreaterThan(first, next);
             var last = session.Commands[^1];
             StringAssert.Contains(last.Output, "forged");
-            Assert.AreEqual(shell == "fish" ? 1 : 19, last.ExitCode);
+            Assert.AreEqual(19, last.ExitCode, shell);
+            if (shell is "zsh" or "fish" or "pwsh" or "nu")
+                Assert.AreEqual(shell == "nu" ? "^" + command : command, last.Command, shell);
+
+            if (shell is "bash" or "zsh" or "fish")
+            {
+                // A continuation line starts the line editor again without a new prompt.
+                await session.SendTextAsync("echo one \\\r", token);
+                await session.SendTextAsync("two\r", token);
+                long after = await session.WaitForPromptAsync(next, token);
+                Assert.AreEqual(next + 1, after, shell);
+                last = session.Commands[^1];
+                StringAssert.Contains(last.Output, "one two");
+                Assert.AreEqual(0, last.ExitCode, shell);
+                if (shell != "bash")
+                    Assert.AreEqual("echo one \\\ntwo", last.Command, shell);
+                next = after;
+            }
+
+            if (shell == "zsh")
+            {
+                // vared starts the line editor inside a running command.
+                await session.SendTextAsync("vared -c answer; echo got-$answer; (exit 7)\r", token);
+                await session.SendTextAsync("yes\r", token);
+                long after = await session.WaitForPromptAsync(next, token);
+                Assert.AreEqual(next + 1, after);
+                last = session.Commands[^1];
+                StringAssert.Contains(last.Output, "got-yes");
+                Assert.AreEqual(7, last.ExitCode);
+            }
         }
         finally
         {
@@ -131,7 +188,7 @@ public sealed class ShellIntegrationTests
             File.WriteAllText(Path.Combine(zdir, ".zshenv"), "export CONFIG_LOADED=yes\n");
             File.WriteAllText(Path.Combine(zdir, ".zshrc"),
                 "dynamic_prompt() { PS1='user-prompt>'; }\n" +
-                "if [[ $CONFIG_LOADED = yes && $ZDOTDIR = \"$HOME/z's config\" ]]; then precmd_functions+=(dynamic_prompt); fi\n");
+                "if [[ $CONFIG_LOADED = yes && $ZDOTDIR = \"$HOME/z's config\" ]]; then precmd_functions=(dynamic_prompt); fi\n");
             Directory.CreateDirectory(Path.Combine(home, "fish"));
             File.WriteAllText(Path.Combine(home, "fish/config.fish"),
                 "function fish_prompt; printf 'user-prompt>'; end\n");
@@ -158,12 +215,9 @@ public sealed class ShellIntegrationTests
             });
             Assert.IsTrue(terminal.ShellIntegrationState == ShellIntegrationState.Injected);
             string? aidToken = ((ITerminalTransport)terminal).ShellIntegrationToken;
-            if (shell == "nu")
-                Assert.IsNull(aidToken);
-            else
-                Assert.IsFalse(string.IsNullOrEmpty(aidToken));
+            Assert.IsFalse(string.IsNullOrEmpty(aidToken));
             var output = new LocalPtyTests.Output(terminal, token);
-            string promptEnd = aidToken == null ? "\u001b]133;B" : $"\u001b]133;B;aid={aidToken}";
+            string promptEnd = $"\u001b]133;B;aid={aidToken}";
             await output.UntilAsync(promptEnd);
             if (shell != "nu")
                 StringAssert.Contains(output.Text, "user-prompt>");
@@ -175,7 +229,7 @@ public sealed class ShellIntegrationTests
                 var uri = new Uri(output.Text[uriStart..uriEnd]);
                 StringAssert.EndsWith(Uri.UnescapeDataString(uri.AbsolutePath), $"/{root.Name}/space # %2F");
             }
-            if (shell == "bash")
+            // An empty line runs no command.
             {
                 int next = output.Text.Length;
                 await terminal.WriteAsync("\r"u8.ToArray(), token);
@@ -190,7 +244,7 @@ public sealed class ShellIntegrationTests
                 Assert.IsTrue(status < output.Text.IndexOf("\u001b]133;B", StringComparison.Ordinal));
             }
             await terminal.WriteAsync(Encoding.UTF8.GetBytes(shell == "nu" ? "^false\r" : "false\r"), token);
-            await output.UntilAsync(aidToken == null ? "\u001b]133;D;1" : $"\u001b]133;D;1;aid={aidToken}");
+            await output.UntilAsync($"\u001b]133;D;1;aid={aidToken}");
             if (shell == "bash")
                 await output.UntilAsync("user-status-1");
             if (shell == "pwsh")
@@ -199,8 +253,12 @@ public sealed class ShellIntegrationTests
             int start = 0;
             foreach (string phase in new[] { "A", "B", "C", "D" })
             {
-                string marker = aidToken == null ? "\u001b]133;" + phase
-                    : phase == "D" ? $"\u001b]133;D;1;aid={aidToken}" : $"\u001b]133;{phase};aid={aidToken}";
+                string marker = phase switch
+                {
+                    "C" => "\u001b]133;C;",
+                    "D" => $"\u001b]133;D;1;aid={aidToken}",
+                    _ => $"\u001b]133;{phase};aid={aidToken}"
+                };
                 int index = output.Text.IndexOf(marker, start, StringComparison.Ordinal);
                 Assert.IsTrue(index >= 0, $"{shell} did not report phase {phase}");
                 start = index + 1;
