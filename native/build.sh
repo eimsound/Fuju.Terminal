@@ -84,7 +84,7 @@ set -- "$build/terminal.o"
 case "$target" in
     *-linux-gnu|*-apple-darwin)
         if [ -f pty.c ]; then
-            compile pty -D_GNU_SOURCE -D_DARWIN_C_SOURCE
+            compile pty
             set -- "$@" "$build/pty.o"
         fi ;;
 esac
