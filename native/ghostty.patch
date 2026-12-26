@@ -1,0 +1,205 @@
+--- a/build.zig
++++ b/build.zig
+@@ -241,7 +241,7 @@
+             "ghostty-vt-static.lib"
+         else
+             "libghostty-vt.a";
+-        b.getInstallStep().dependOn(&b.addInstallLibFile(
++        b.step("fuju", "Install only the static library").dependOn(&b.addInstallLibFile(
+             libghostty_vt_static.output,
+             static_lib_name,
+         ).step);
+@@ -255,6 +255,8 @@
+             }).step);
+         }
+     }
++
++    if (config.emit_lib_vt) return;
+
+     // libghostty-vt xcframework (Apple only, universal binary).
+     // Only when building on macOS (not cross-compiling) since
+--- a/src/terminal/sys.zig
++++ b/src/terminal/sys.zig
+@@ -16,7 +16,7 @@
+ /// and the exact semantics are up to callers. For example, the Kitty Graphics
+ /// Protocol will work but cannot accept PNG images.
+ pub var decode_png: ?DecodePngFn = png: {
+-    if (build_options.artifact == .lib) break :png null;
++    if (!build_options.kitty_graphics) break :png null;
+     break :png &decodePngWuffs;
+ };
+
+--- a/src/lib/allocator.zig
++++ b/src/lib/allocator.zig
+@@ -39,6 +39,8 @@
+
+ /// C: GhosttyAllocatorFreeFn
+ pub const FreeFn = *const fn (?*anyopaque, memory: *anyopaque, memory_len: usize, alignment: u8, ret_addr: usize) callconv(.c) void;
++
++extern const fuju_wasm_allocator: Allocator;
+
+ /// Returns the Zig allocator for a C API allocator argument. A null
+ /// argument selects the platform default. In Debug builds this also
+@@ -67,7 +69,7 @@
+     if (comptime builtin.link_libc) return std.heap.c_allocator;
+
+     // Wasm
+-    if (comptime builtin.target.cpu.arch.isWasm()) return std.heap.wasm_allocator;
++    if (comptime builtin.target.cpu.arch.isWasm()) return fuju_wasm_allocator.zig();
+
+     // Freestanding targets don't have a default heap. Using the failing
+     // allocator makes a missing allocator show up as out-of-memory.
+--- a/src/os/wasm.zig
++++ b/src/os/wasm.zig
+@@ -22,4 +22,4 @@
+ pub const alloc = if (builtin.is_test)
+     std.testing.allocator
+ else
+-    std.heap.wasm_allocator;
++    @import("../lib/allocator.zig").default(null);
+--- a/src/terminal/PageList.zig
++++ b/src/terminal/PageList.zig
+@@ -330,7 +330,7 @@
+ ///
+ /// Test builds use the native pool even on wasm so that pool memory goes
+ /// through the testing allocator and participates in leak detection.
+-const wasm_page_pool = builtin.target.cpu.arch.isWasm() and !builtin.is_test;
++const wasm_page_pool = false;
+
+ /// The memory pool we use for page memory buffers. We use a separate pool
+ /// so we can allocate these with a page allocator. We have to use a page
+@@ -587,7 +587,7 @@
+
+     // Native freestanding targets don't have an OS page allocator, so use
+     // the allocator provided by the embedder.
+-    if (native_freestanding) return alloc;
++    if (native_freestanding or builtin.target.cpu.arch.isWasm()) return alloc;
+
+     // On non-macOS we use our standard Zig page allocator.
+     if (!builtin.target.os.tag.isDarwin()) return std.heap.page_allocator;
+--- a/src/terminal/build_options.zig
++++ b/src/terminal/build_options.zig
+@@ -272,7 +272,7 @@
+     /// targets, so it is always disabled there regardless of the
+     /// feature setting.
+     pub fn kittyGraphics(self: Options, target: std.Target) bool {
+-        if (target.os.tag == .freestanding) return false;
++        if (target.os.tag == .freestanding and !target.cpu.arch.isWasm()) return false;
+         return self.features.kitty_graphics;
+     }
+
+--- a/src/terminal/kitty/graphics_image.zig
++++ b/src/terminal/kitty/graphics_image.zig
+@@ -172,6 +172,7 @@
+             }
+         }
+
++        if (comptime builtin.target.cpu.arch.isWasm()) return error.UnsupportedMedium;
+         // Otherwise, the payload data is guaranteed to be a path.
+
+         if (comptime builtin.target.os.tag != .windows) {
+--- a/src/build/GhosttyLibVt.zig
++++ b/src/build/GhosttyLibVt.zig
+@@ -301,9 +301,6 @@
+                 lib.root_module.stack_protector = false;
+             }
+
+-            // The Zig standard library uses NT and kernel32 symbols.
+-            lib.root_module.linkSystemLibrary("ntdll", .{});
+-            lib.root_module.linkSystemLibrary("kernel32", .{});
+         }
+
+         // Building an MSVC DLL requires the full CRT library chain.
+--- a/pkg/wuffs/build.zig
++++ b/pkg/wuffs/build.zig
+@@ -3,6 +3,7 @@
+
+ // All the C macros defined so that the header matches the build.
+ const defines = [_][]const u8{
++    "WUFFS_CONFIG__AVOID_CPU_ARCH",
+     "WUFFS_CONFIG__MODULES",
+     "WUFFS_CONFIG__MODULE__AUX__BASE",
+     "WUFFS_CONFIG__MODULE__AUX__IMAGE",
+@@ -42,15 +43,8 @@
+
+     translate: {
+         const wuffs_dep = b.lazyDependency("wuffs", .{}) orelse break :translate;
+-        const include_paths: []const std.Build.LazyPath = switch (windows) {
+-            true => &.{wuffs_dep.path("release/c")},
+-
+-            // Wuffs only needs stdlib.h and string.h from libc, and only for
+-            // a handful of declarations. We provide minimal versions of these
+-            // headers so that wuffs can be translated and compiled without
+-            // libc, notably for freestanding targets (wasm32) but this also
+-            // avoids requiring an Apple SDK for translate-c on macOS.
+-            false => &.{ b.path("include"), wuffs_dep.path("release/c") },
++        const include_paths: []const std.Build.LazyPath = &.{
++            b.path("include"), wuffs_dep.path("release/c"),
+         };
+
+         // Split up macro flags so that we can add them to translation
+@@ -96,7 +90,8 @@
+             .target = target,
+             .optimize = optimize,
+             .include_paths = include_paths,
+-            .link_libc = windows,
++            .link_libc = false,
++            .libc_file = .{ .direct = null },
+             .extra_args = macro_flags,
+         });
+
+--- a/pkg/wuffs/include/stdlib.h
++++ b/pkg/wuffs/include/stdlib.h
+@@ -4,6 +4,11 @@
+ #define GHOSTTY_WUFFS_STDLIB_H
+
+ #include <stddef.h>
++#ifdef _MSC_VER
++unsigned short _byteswap_ushort(unsigned short);
++unsigned long _byteswap_ulong(unsigned long);
++unsigned long long _byteswap_uint64(unsigned long long);
++#endif
+
+ void *malloc(size_t size);
+ void *calloc(size_t count, size_t size);
+--- a/pkg/wuffs/src/main.zig
++++ b/pkg/wuffs/src/main.zig
+@@ -17,38 +17,6 @@
+     data: []u8,
+ };
+
+-// Wuffs' generated `wuffs_foo__bar__alloc()` convenience functions are the
+-// only code that references libc's calloc/free. We never call them
+-// and linker garbage collection strips them, but that isn't guaranteed.
+-// When libc isn't linked there would be nothing to provide calloc/free if
+-// they survive, so export stubs to satisfy the link. Weak so that any real
+-// definition wins. Hidden keeps them out of the export table where the
+-// format honors it (e.g. wasm).
+-comptime {
+-    if (!builtin.link_libc) {
+-        @export(&callocStub, .{
+-            .name = "calloc",
+-            .linkage = .weak,
+-            .visibility = .hidden,
+-        });
+-        @export(&freeStub, .{
+-            .name = "free",
+-            .linkage = .weak,
+-            .visibility = .hidden,
+-        });
+-    }
+-}
+-
+-fn callocStub(count: usize, size: usize) callconv(.c) ?*anyopaque {
+-    _ = count;
+-    _ = size;
+-    return null;
+-}
+-
+-fn freeStub(ptr: ?*anyopaque) callconv(.c) void {
+-    _ = ptr;
+-}
+-
+ test {
+     refAllDeclsRecursive(@This());
+ }
