@@ -149,17 +149,17 @@ public sealed partial class TerminalNode : Node
         {
             if (_view is not { } view)
                 return;
-            if (value != null && (!Contains(value.Start) || !Contains(value.End)))
+            if (value != null && (!InBuffer(value.Start) || !InBuffer(value.End)))
                 throw new ArgumentOutOfRangeException(nameof(value));
             view.Selection = value;
             _selection = view.Selection;
             _overlay.InvalidatePaint();
             InvalidateSemantics();
-
-            bool Contains(TerminalPoint point) => (uint)point.Column < view.Frame.Columns &&
-                (uint)point.Row < view.Frame.History + view.Frame.Rows.Length;
         }
     }
+
+    private bool InBuffer(TerminalPoint point) => (uint)point.Column < Frame.Columns &&
+        (uint)point.Row < Frame.History + Frame.Rows.Length;
 
     /// <summary>Selected text with soft wraps joined.</summary>
     public string SelectedText => _view?.SelectedText() ?? "";

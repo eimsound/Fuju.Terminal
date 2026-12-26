@@ -39,7 +39,7 @@ public sealed partial class TerminalNode
         // The synchronous entry point skips every yield. Only the probe's frame changes during the scan.
         var probe = _search = Session.TryAttach(static () => { });
         if (probe == null)
-            return false;
+            return Reveal(text, null);
         try
         {
             var previous = _query == text ? _match : null;
@@ -48,7 +48,7 @@ public sealed partial class TerminalNode
             token.ThrowIfCancellationRequested();
             if (probe != _search || !probe.Capture(int.MaxValue))
                 return false;
-            return await Scan(probe, text, backwards, previous, yieldToUI, token);
+            return await Scan(probe, text, backwards, Convert(previous, _view, probe), yieldToUI, token);
         }
         finally
         {
@@ -126,7 +126,7 @@ public sealed partial class TerminalNode
                 {
                     candidate = (start, end);
                     if (!backwards)
-                        return Reveal(text, new(start, end));
+                        return Reveal(text, Convert(new(start, end), probe, _view));
                 }
             }
             if (!row.Wrap)
@@ -136,12 +136,20 @@ public sealed partial class TerminalNode
                 !probe.CaptureRow(nextRow))
                 return false;
         }
-        return Reveal(text, (candidate ?? wrapped) is { } hit ? new(hit.Start, hit.End) : null);
+        return Reveal(text, (candidate ?? wrapped) is { } hit ? Convert(new(hit.Start, hit.End), probe, _view) : null);
 
         static bool Equal(char a, char b) => char.ToUpperInvariant(a) == char.ToUpperInvariant(b);
         static bool Before(TerminalPoint a, TerminalPoint b) =>
             a.Row < b.Row || (a.Row == b.Row && a.Column < b.Column);
     }
+
+    // Each attachment exchanges points in its own captured frame; convert through the engine.
+    private static TerminalSelection? Convert(TerminalSelection? value, TerminalSession.Attachment? from, TerminalSession.Attachment? to) =>
+        value != null && from != null && to != null &&
+        from.ToEngine(value.Start) is { } s && from.ToEngine(value.End) is { } e &&
+        to.FromEngine(s) is { } start && to.FromEngine(e) is { } end
+            ? value with { Start = start, End = end }
+            : null;
 
     private bool Reveal(string text, TerminalSelection? match)
     {

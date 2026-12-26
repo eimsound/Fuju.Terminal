@@ -119,7 +119,8 @@ public sealed partial class TerminalNode
         if (!released && (point.Y < _origin.Y || point.Y > _origin.Y + _viewport.Height))
             ScrollBy(point.Y < _origin.Y ? 1 : -1);
         var end = CellAt(point);
-        if (_view!.Drag is { } anchor && !anchor.Equals(end))
+        // Trimmed history can carry the anchor out of the buffer before the next capture.
+        if (_view!.Drag is { } anchor && !anchor.Equals(end) && InBuffer(anchor) && InBuffer(end))
             Selection = new(anchor, end, _rectangle);
         if (released)
             _view.Drag = null;

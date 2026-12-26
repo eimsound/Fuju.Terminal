@@ -247,6 +247,22 @@ public sealed class TerminalSessionTests
     }
 
     [TestMethod]
+    public async Task ViewPointsNeverResolveToOtherRowsAfterHistoryIsTrimmed()
+    {
+        await using var session = new TerminalSession(new TerminalSessionOptions { Columns = 10, Rows = 3, HistoryLines = 4 });
+        using var view = session.Attach(() => { });
+        await session.FeedAsync("\e]8;;https://target.example\aTARGET\e]8;;\a");
+        Assert.IsTrue(view.Capture());
+        var target = new TerminalPoint(0, view.Frame.Top);
+        Assert.AreEqual("https://target.example", view.Hyperlink(target.Column, target.Row));
+        // Every later line links elsewhere, so a stale row index would find another link.
+        await session.FeedAsync(string.Concat(Enumerable.Range(0, 50000).Select(i => $"\r\n\e]8;;https://{i}.example\aline{i}\e]8;;\a")));
+        Assert.IsNull(view.Hyperlink(target.Column, target.Row));
+        view.Selection = new(target, new(5, target.Row));
+        Assert.AreEqual("", view.SelectedText());
+    }
+
+    [TestMethod]
     public async Task PrimaryAnchorsSurviveResizingTheAlternateScreen()
     {
         await using var session = new TerminalSession(new TerminalSessionOptions { Columns = 6, Rows = 4 });
@@ -276,6 +292,9 @@ public sealed class TerminalSessionTests
         await session.FeedAsync("\e[H\e[L\e[1");
         await session.FeedAsync("T");
         Assert.AreEqual("abc", view.SelectedText());
+        // Until the next capture the selection stays where the captured frame shows it.
+        Assert.AreEqual(2, view.Selection?.Start.Row);
+        Assert.IsTrue(view.Capture());
         Assert.AreEqual(4, view.Selection?.Start.Row);
     }
 

@@ -96,7 +96,7 @@ public sealed partial class TerminalSession
     {
         private int _pending;
         private volatile bool _detached;
-        private TerminalEngine.Pin _top, _drag;
+        private TerminalEngine.Pin _top, _frameTop, _drag;
         private Range _selection, _match;
 
         private struct Range
@@ -170,8 +170,31 @@ public sealed partial class TerminalSession
                     else if (owner.Locate(_top)?.Row != Frame.Top)
                         owner._engine.Track(ref _top, 0, Frame.Top);
                 }
+                if (owner.Locate(_frameTop)?.Row != Frame.Top)
+                    owner._engine.Track(ref _frameTop, 0, Frame.Top);
                 return true;
             }
+        }
+
+        // Points a view exchanges are in its captured frame. Trimmed history or reflow can
+        // move those rows in the engine before the next capture; the frame's top row follows them.
+        private int? Shift()
+        {
+            if (!_frameTop.IsSet)
+                return 0;
+            return owner.Locate(_frameTop) is { } top ? top.Row - Frame.Top : null;
+        }
+
+        internal TerminalPoint? ToEngine(TerminalPoint point)
+        {
+            lock (owner._gate)
+                return Shift() is int shift && point.Row + shift >= 0 ? new TerminalPoint(point.Column, point.Row + shift) : null;
+        }
+
+        internal TerminalPoint? FromEngine(TerminalPoint point)
+        {
+            lock (owner._gate)
+                return Shift() is int shift ? new TerminalPoint(point.Column, point.Row - shift) : null;
         }
 
         internal bool CaptureRow(int row)
@@ -197,7 +220,7 @@ public sealed partial class TerminalSession
             get
             {
                 lock (owner._gate)
-                    return _detached || owner._disposed != 0 ? null : owner.Locate(_drag);
+                    return _detached || owner._disposed != 0 || owner.Locate(_drag) is not { } drag ? null : FromEngine(drag);
             }
             set
             {
@@ -209,12 +232,17 @@ public sealed partial class TerminalSession
         private TerminalSelection? ReadRange(in Range range)
         {
             lock (owner._gate)
-            {
-                if (!_detached && owner._disposed == 0 && range.First.IsSet &&
-                    owner.Locate(range.First) is { } start && owner.Locate(range.Last) is { } end)
-                    return new(start, end, range.Rectangle);
-                return null;
-            }
+                return EngineRange(range) is { } value && FromEngine(value.Start) is { } start && FromEngine(value.End) is { } end
+                    ? value with { Start = start, End = end }
+                    : null;
+        }
+
+        private TerminalSelection? EngineRange(in Range range)
+        {
+            if (!_detached && owner._disposed == 0 && range.First.IsSet &&
+                owner.Locate(range.First) is { } start && owner.Locate(range.Last) is { } end)
+                return new(start, end, range.Rectangle);
+            return null;
         }
 
         private void SetRange(ref Range range, TerminalSelection? value)
@@ -231,8 +259,8 @@ public sealed partial class TerminalSession
         {
             if (_detached || owner._disposed != 0)
                 return;
-            if (point is { } p && Frame.Alternate == owner._engine.Alternate)
-                owner._engine.Track(ref pin, p.Column, p.Row);
+            if (point is { } p && Frame.Alternate == owner._engine.Alternate && ToEngine(p) is { } engine)
+                owner._engine.Track(ref pin, engine.Column, engine.Row);
             else
                 owner._engine.Clear(ref pin);
         }
@@ -240,7 +268,7 @@ public sealed partial class TerminalSession
         internal string SelectedText(bool unwrap = true)
         {
             lock (owner._gate)
-                return Selection is { } s ? owner.Select(s, unwrap) : "";
+                return EngineRange(_selection) is { } s ? owner.Select(s, unwrap) : "";
         }
 
         internal string? Hyperlink(int column, int row)
@@ -248,9 +276,9 @@ public sealed partial class TerminalSession
             lock (owner._gate)
             {
                 if (_detached || owner._disposed != 0 || Frame.Alternate != owner._engine.Alternate ||
-                    (uint)column >= owner._engine.Columns || row < 0)
+                    (uint)column >= owner._engine.Columns || ToEngine(new(column, row)) is not { } engine)
                     return null;
-                return owner._engine.Hyperlink(column, row);
+                return owner._engine.Hyperlink(column, engine.Row);
             }
         }
 
@@ -315,6 +343,7 @@ public sealed partial class TerminalSession
                     Selection = Match = null;
                     Drag = null;
                     owner._engine.Clear(ref _top);
+                    owner._engine.Clear(ref _frameTop);
                 }
                 _detached = true;
                 owner._views.Remove(this);
