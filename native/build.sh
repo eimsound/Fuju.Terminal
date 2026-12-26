@@ -102,6 +102,9 @@ case "$target" in
     *-linux-gnu|*-apple-darwin)
         compile pty
         set -- "$@" "$build/pty.o" ;;
+    *-emscripten)
+        compile pty_wasm
+        set -- "$@" "$build/pty_wasm.o" ;;
 esac
 # Zig stores absolute paths as archive member names. Repack with basenames.
 objects=$(mktemp -d "$build/objects.XXXXXX")
