@@ -86,7 +86,7 @@ public sealed class TerminalEngineTests
         var events = new List<(EngineEvent Kind, int A, string Text)>();
         using var engine = new TerminalEngine(32, 4, callback: (kind, a, b, data, extra) =>
         {
-            events.Add((kind, a, Encoding.UTF8.GetString(data)));
+            events.Add(((EngineEvent)kind, a, Encoding.UTF8.GetString(data)));
             return new EngineReply(true, "Hi"u8.ToArray());
         });
         engine.Write("\a\e]2;ti"u8);

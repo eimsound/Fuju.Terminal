@@ -16,7 +16,7 @@ internal readonly struct EngineReply(bool allowed, ReadOnlyMemory<byte> text = d
     internal readonly ReadOnlyMemory<byte> Text = text;
 }
 
-internal delegate EngineReply EngineCallback(EngineEvent kind, int a, int b, ReadOnlySpan<byte> data, ReadOnlySpan<byte> extra);
+internal delegate EngineReply EngineCallback(int kind, int a, int b, ReadOnlySpan<byte> data, ReadOnlySpan<byte> extra);
 
 // Serialize all access on the session executor. Effects run inline and must
 // copy any bytes they retain. Never call the engine from an effect.
@@ -110,7 +110,7 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
                 engine.Held = a != 0;
             if (engine._callback is null || engine._error is not null)
                 return 0;
-            var reply = engine._callback(kind, a, b, new(data, checked((int)size)), new(extra, checked((int)extraSize)));
+            var reply = engine._callback((int)kind, a, b, new(data, checked((int)size)), new(extra, checked((int)extraSize)));
             if (!reply.Allowed)
                 return 0;
             if (kind == EngineEvent.ClipboardRead)
