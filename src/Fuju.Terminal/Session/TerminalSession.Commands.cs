@@ -85,7 +85,7 @@ public sealed partial class TerminalSession
             case EngineEvent.PromptStart:
             case EngineEvent.InputStart:
                 FinishCommand(null);
-                if (!_atPrompt)
+                if (kind == EngineEvent.PromptStart || !_atPrompt)
                 {
                     _promptCount++;
                     _nextPrompt?.TrySetResult(_promptCount);
@@ -114,7 +114,7 @@ public sealed partial class TerminalSession
 
     private void RefreshCommand()
     {
-        if (_active == null || _outputStart == null)
+        if (_active == null || _outputStart == null || _outputStart.Alternate != Inspect(0).Alternate)
             return;
         var output = UntilCursor(_outputStart, out bool truncated);
         _active = _active with { Output = output, Truncated = truncated || _active.Truncated };
@@ -162,12 +162,22 @@ public sealed partial class TerminalSession
             row--;
             col = _size.Columns - 1;
         }
-        int oldest = Math.Max(0, row - limit / _size.Columns);
-        truncated = start.Point.Row < oldest || !Locate(start, frame.History);
-        TerminalPoint from = truncated ? new(0, oldest) : start.Point;
+        truncated = !Locate(start, frame.History);
+        TerminalPoint from = truncated ? new(0, 0) : start.Point;
         if (row < from.Row || (row == from.Row && col < from.Column))
             return "";
-        string value = _engine.SelectText(from.Column, from.Row, col, row);
+
+        // Start with a dense screenful of text. Extend sparse selections
+        // backward until the rendered text itself fills the budget.
+        int step = limit / _size.Columns;
+        int oldest = row + 1;
+        string value;
+        do
+        {
+            oldest = Math.Max(from.Row, oldest - step);
+            value = _engine.SelectText(oldest == from.Row ? from.Column : 0, oldest, col, row);
+            step = Math.Min(step * 2, 1_000_000 / _size.Columns);
+        } while (oldest > from.Row && value.Length <= limit);
         if (value.Length <= limit)
             return value;
         truncated = true;

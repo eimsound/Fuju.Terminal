@@ -56,6 +56,28 @@ public sealed class TerminalSessionTests
     }
 
     [TestMethod]
+    public async Task RepeatedPrimaryPromptCompletesWaitWithoutAnInterveningCommand()
+    {
+        await using var session = new TerminalSession();
+        await session.FeedAsync("\e]133;A\a$ \e]133;B\a");
+        var next = session.WaitForPromptAsync(session.PromptCount);
+        await session.FeedAsync("\r\n\e]133;A\a$ \e]133;B\a");
+        Assert.AreEqual(2L, await next.WaitAsync(Timeout));
+        Assert.AreEqual(2L, session.PromptCount);
+    }
+
+    [TestMethod]
+    public async Task WideGridCommandBudgetCountsRenderedTextAfterRowsMove()
+    {
+        await using var session = new TerminalSession(new TerminalSessionOptions { Columns = 1024, Rows = 4 });
+        string lines = string.Concat(Enumerable.Repeat("ab\r\n", 70));
+        await session.FeedAsync("before\r\n\e]133;C\afirst\r\n\e[2;1H\e[L\e[4;1H" + lines + "done\e]133;D;0\a");
+        var command = session.Commands.Single();
+        Assert.IsFalse(command.Truncated);
+        Assert.AreEqual("first\n" + lines.Replace("\r", "") + "done", command.Output);
+    }
+
+    [TestMethod]
     public async Task CommandEndingAtTheRightMarginIncludesThePendingWrapCell()
     {
         await using var session = new TerminalSession(new TerminalSessionOptions { Columns = 5 });
