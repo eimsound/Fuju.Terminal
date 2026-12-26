@@ -234,8 +234,8 @@ public sealed partial class TerminalSession
 
         // Detach is synchronous. Observe failures from best-effort transport
         // updates, including shutdown racing the enqueue.
-        private async Task ReconcileAsync(Func<Output?> update) =>
-            await owner.QueueOutputAsync(update, default).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        private Task ReconcileAsync(Func<Output?> update) =>
+            ObserveCompletionAsync(owner.QueueOutputAsync(update, default));
 
         public void Dispose()
         {

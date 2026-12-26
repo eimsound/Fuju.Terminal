@@ -217,7 +217,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
             throw;
         }
         if (job.Pages == null)
-            await job.Done.Task.WaitAsync(token).ConfigureAwait(false);
+            await WaitOrCancelAsync(job.Done.Task, token).ConfigureAwait(false);
         else
             await job.Done.Task.ConfigureAwait(false);
     }
@@ -267,6 +267,30 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         _output.Writer.TryComplete();
     }
 
+    // A borrowed stream can ignore cancellation or report a late I/O
+    // failure. Stop waiting immediately but still observe its completion.
+    private static async ValueTask WaitOrCancelAsync(Task operation, CancellationToken token)
+    {
+        try
+        {
+            await operation.WaitAsync(token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            _ = ObserveCompletionAsync(operation);
+            throw;
+        }
+    }
+
+    private static async ValueTask<int> WaitOrCancelAsync(Task<int> operation, CancellationToken token)
+    {
+        await WaitOrCancelAsync((Task)operation, token).ConfigureAwait(false);
+        return await operation.ConfigureAwait(false);
+    }
+
+    private static async Task ObserveCompletionAsync(Task operation) =>
+        await operation.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
     private async Task WriteAsync()
     {
         await foreach (var output in _output.Reader.ReadAllAsync().ConfigureAwait(false))
@@ -281,13 +305,13 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
                 using var pending = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, job?.Token ?? default);
                 pending.Token.ThrowIfCancellationRequested();
                 if (output.Data is { } data)
-                    await _transport!.WriteAsync(data, pending.Token).AsTask().WaitAsync(_stop.Token)
+                    await WaitOrCancelAsync(_transport!.WriteAsync(data, pending.Token).AsTask(), _stop.Token)
                         .ConfigureAwait(false);
                 else
                 {
                     var s = output.Size;
-                    await _transport!.ResizeAsync(s.Columns, s.Rows, s.CellWidth, s.CellHeight, pending.Token)
-                        .AsTask().WaitAsync(_stop.Token).ConfigureAwait(false);
+                    var resize = _transport!.ResizeAsync(s.Columns, s.Rows, s.CellWidth, s.CellHeight, pending.Token);
+                    await WaitOrCancelAsync(resize.AsTask(), _stop.Token).ConfigureAwait(false);
                 }
                 job?.Done.TrySetResult();
             }
@@ -302,10 +326,10 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         try
         {
             int count;
-            while ((count = await _transport!.ReadAsync(buffer, _stop.Token).AsTask()
-                .WaitAsync(_stop.Token).ConfigureAwait(false)) != 0)
+            while ((count = await WaitOrCancelAsync(_transport!.ReadAsync(buffer, _stop.Token).AsTask(),
+                _stop.Token).ConfigureAwait(false)) != 0)
                 await FeedAsync(buffer.AsMemory(0, count), _stop.Token).ConfigureAwait(false);
-            int code = await _transport.ExitCode.WaitAsync(_stop.Token).ConfigureAwait(false);
+            int code = await WaitOrCancelAsync(_transport.ExitCode, _stop.Token).ConfigureAwait(false);
             lock (_gate)
                 _exitCode = code;
         }
