@@ -132,8 +132,7 @@ static void clipboard_write(GhosttyTerminal t, void *p, const GhosttyClipboardWr
 
 // Called synchronously while the managed reply bytes are pinned.
 API void fuju_vt_clipboard_reply(const GhosttyClipboardRead *r, const uint8_t *data, size_t len) {
-    GhosttyClipboardContent c = {.mime = {.ptr = (const uint8_t *)"text/plain", .len = 10},
-                                 .data = {.ptr = data, .len = len}};
+    GhosttyClipboardContent c = {.mime = r->mimes_len ? r->mimes[0] : EMPTY, .data = {.ptr = data, .len = len}};
     GhosttyClipboardReadReply reply = {.size = sizeof(reply), .result = GHOSTTY_CLIPBOARD_READ_RESULT_SUCCESS,
                                        .contents = &c, .contents_len = 1};
     r->reply(r, &reply);
@@ -198,6 +197,7 @@ static int init(Engine *e, size_t lines, size_t bytes, uint64_t images) {
     TRY(ghostty_key_encoder_new(NULL, &e->keyboard));
     TRY(ghostty_key_event_new(NULL, &e->key));
     TRY(ghostty_mouse_encoder_new(NULL, &e->mouse));
+    TRY(ghostty_mouse_encoder_set(e->mouse, GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL, &(bool){true}));
     TRY(ghostty_mouse_event_new(NULL, &e->pointer));
     TRY(SET(SCROLLBACK_MAX_BYTES, &bytes));
     TRY(SET(SCROLLBACK_MAX_LINES, &lines));
@@ -481,7 +481,10 @@ static int grid(Engine *e, uint16_t x, uint32_t y, GhosttyGridRef *ref) {
 }
 API int fuju_vt_hyperlink(Engine *e, uint16_t x, uint32_t y, uint8_t *buf, size_t cap, size_t *len) {
     GhosttyGridRef ref;
-    TRY(grid(e, x, y, &ref));
+    // A viewer can still be displaying a frame from before a resize or history prune.
+    int result = grid(e, x, y, &ref);
+    if (result == GHOSTTY_INVALID_VALUE) return GHOSTTY_NO_VALUE;
+    if (result) return result;
     return ghostty_grid_ref_hyperlink_uri(&ref, buf, cap, len);
 }
 API int fuju_vt_text(Engine *e, int area, uint16_t x, uint32_t y, uint16_t x2, uint32_t y2,

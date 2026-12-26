@@ -37,6 +37,19 @@ public sealed class TerminalEngineTests
     }
 
     [TestMethod]
+    public void HyperlinksExpireWithTheGridAndColumnsMustFitTheNativeCoordinate()
+    {
+        using var engine = new TerminalEngine(12, 2);
+        engine.Write("\r\n\e[10G\e]8;;https://example.org\aX\e]8;;\a"u8);
+        Assert.AreEqual("https://example.org", engine.Hyperlink(9, 1));
+        engine.Resize(8, 2, 8, 16);
+        Assert.IsNull(engine.Hyperlink(9, 1));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => engine.Hyperlink(-1, 0));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => engine.SelectText(65536, 0, 0, 0));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => engine.SelectText(0, 0, -1, 0));
+    }
+
+    [TestMethod]
     public void ViewsKeepSeparateHistoryAndRespectSynchronizedOutput()
     {
         using var engine = new TerminalEngine(12, 2);
@@ -100,6 +113,39 @@ public sealed class TerminalEngineTests
         Assert.IsTrue(events.Contains((EngineEvent.UnknownApc, 0, "opaque")));
         Assert.IsTrue(events.Contains((EngineEvent.ClipboardWrite, 0, "Hi")));
         Assert.IsTrue(events.Exists(e => e.Kind == EngineEvent.Writeback && e.Text.Contains("SGk=", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public void ClipboardReplyUsesTheApprovedMimeType()
+    {
+        var output = new StringBuilder();
+        using var engine = new TerminalEngine(12, 2, callback: (kind, a, b, data, extra) =>
+        {
+            if ((EngineEvent)kind == EngineEvent.Writeback)
+                output.Append(Encoding.UTF8.GetString(data));
+            if ((EngineEvent)kind == EngineEvent.ClipboardRead && data.SequenceEqual("text/plain;charset=utf-8"u8))
+                return new EngineReply(true, "Hi"u8.ToArray());
+            return default;
+        });
+        engine.Write("\e]5522;type=read;dGV4dC9wbGFpbjtjaGFyc2V0PXV0Zi04\a"u8);
+        StringAssert.Contains(output.ToString(), "status=DATA:mime=dGV4dC9wbGFpbjtjaGFyc2V0PXV0Zi04;SGk=");
+    }
+
+    [TestMethod]
+    public void MouseMotionTracksCellsUntilResizeExceptInPixelMode()
+    {
+        using var engine = new TerminalEngine(20, 5, 8, 16);
+        engine.Write("\e[?1002h\e[?1006h"u8);
+        Assert.IsFalse(engine.EncodeMouse(EngineMouseAction.Press, EngineButton.Left, 1, 1).IsEmpty);
+        Assert.IsTrue(engine.EncodeMouse(EngineMouseAction.Motion, EngineButton.Left, 2, 2, pressed: true).IsEmpty);
+        engine.Write("\e[?1003h"u8);
+        Assert.IsFalse(engine.EncodeMouse(EngineMouseAction.Motion, EngineButton.None, 9, 1).IsEmpty);
+        Assert.IsTrue(engine.EncodeMouse(EngineMouseAction.Motion, EngineButton.None, 10, 2).IsEmpty);
+        engine.Resize(21, 5, 8, 16);
+        Assert.IsFalse(engine.EncodeMouse(EngineMouseAction.Motion, EngineButton.None, 10, 2).IsEmpty);
+        engine.Write("\e[?1016h"u8);
+        Assert.IsFalse(engine.EncodeMouse(EngineMouseAction.Motion, EngineButton.None, 10, 2).IsEmpty);
+        Assert.IsFalse(engine.EncodeMouse(EngineMouseAction.Motion, EngineButton.None, 11, 3).IsEmpty);
     }
 
     [TestMethod]

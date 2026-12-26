@@ -235,7 +235,11 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
     private string Extract(int area, int x, int y, int x2, int y2, bool rect, bool unwrap)
     {
         using var call = new Call(this);
+        ArgumentOutOfRangeException.ThrowIfNegative(x);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(x, ushort.MaxValue);
         ArgumentOutOfRangeException.ThrowIfNegative(y);
+        ArgumentOutOfRangeException.ThrowIfNegative(x2);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(x2, ushort.MaxValue);
         ArgumentOutOfRangeException.ThrowIfNegative(y2);
         while (true)
         {
@@ -243,8 +247,8 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
             {
                 nuint len;
                 int result = area == 3
-                    ? EngineNative.Hyperlink(_handle, checked((ushort)x), y, data, (nuint)_buffer.Length, out len)
-                    : EngineNative.Text(_handle, area, checked((ushort)x), y, checked((ushort)x2), y2, rect ? 1 : 0,
+                    ? EngineNative.Hyperlink(_handle, (ushort)x, y, data, (nuint)_buffer.Length, out len)
+                    : EngineNative.Text(_handle, area, (ushort)x, y, (ushort)x2, y2, rect ? 1 : 0,
                         unwrap ? 1 : 0, data, (nuint)_buffer.Length, out len);
                 if (result == NoValue)
                     return string.Empty;
