@@ -29,7 +29,7 @@ public sealed partial class TerminalNode
 
     private void Press(PointerEventArgs args)
     {
-        if (Frame.Columns == 0)
+        if (_view == null || Frame.Columns == 0)
             return;
         Focus();
         var point = CellAt(args.Position);
@@ -106,7 +106,7 @@ public sealed partial class TerminalNode
             return;
         if (released)
             _observer!.Pressed = null;
-        if (!IsEffectivelyEnabled || Frame.Columns == 0)
+        if (!IsEffectivelyEnabled || _view == null || Frame.Columns == 0)
             return;
         var point = PointFromWindow(e.Position);
         if (_button != EngineButton.None)
@@ -129,7 +129,7 @@ public sealed partial class TerminalNode
 
     private void Scroll(ScrollEventArgs args)
     {
-        if (Frame.Columns == 0)
+        if (_view == null || Frame.Columns == 0)
             return;
         _wheelY += args.DeltaY / _height;
         _wheelX += args.DeltaX / _width;

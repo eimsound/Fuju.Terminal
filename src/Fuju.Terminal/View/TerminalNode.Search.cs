@@ -37,7 +37,9 @@ public sealed partial class TerminalNode
             return Reveal(text, null);
 
         // The synchronous entry point skips every yield. Only the probe's frame changes during the scan.
-        var probe = _search = Session.Attach(static () => { });
+        var probe = _search = Session.TryAttach(static () => { });
+        if (probe == null)
+            return false;
         try
         {
             var previous = _query == text ? _match : null;

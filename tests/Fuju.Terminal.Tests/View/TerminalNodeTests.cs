@@ -331,6 +331,43 @@ public sealed class TerminalNodeTests
     }
 
     [TestMethod]
+    public async Task DisposedSessionMountsAndHandlesLateDisposalWithoutThrowing()
+    {
+        await using var disposed = new TerminalSession(FixedGrid());
+        await disposed.FeedAsync("done");
+        await disposed.DisposeAsync();
+        using (var ui = UITest.Mount(() => TerminalUI.Terminal(disposed).TestId("dead"),
+            new TestOptions { PaintsIntoSink = true }))
+        {
+            var node = ui.FindByTestId<TerminalNode>("dead");
+            ui.Focus("dead");
+            ui.Press(Key.PageUp, KeyModifiers.Shift);
+            ui.Press('a', KeyModifiers.Control | KeyModifiers.Shift);
+            ui.Window.Down(new(4, 4));
+            ui.Window.Move(new(20, 4));
+            ui.Window.Up(new(20, 4));
+            ui.Window.Scroll(new(4, 4), 0, 16);
+            Assert.IsFalse(node.Search("done"));
+            Assert.IsFalse(ui.Await(node.SearchAsync("done")));
+        }
+
+        await using var live = new TerminalSession(FixedGrid());
+        await live.FeedAsync("active");
+        Exception? reported = null;
+        using (var ui = UITest.Mount(() => TerminalUI.Terminal(live).OnError(e => reported = e).TestId("live"),
+            new TestOptions { PaintsIntoSink = true }))
+        {
+            var node = ui.FindByTestId<TerminalNode>("live");
+            ui.Focus("live");
+            ui.Await(live.DisposeAsync().AsTask());
+            ui.Window.Resize(new Size(320, 200), 1);
+            ui.WindowFocused = false;
+            Assert.IsFalse(node.Search("active"));
+            Assert.IsNull(reported);
+        }
+    }
+
+    [TestMethod]
     public async Task ShortcutReportsTransportFailureToTheViewHost()
     {
         var failure = new IOException("Disconnected");

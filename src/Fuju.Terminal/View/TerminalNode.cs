@@ -188,10 +188,14 @@ public sealed partial class TerminalNode : Node
     /// <inheritdoc/>
     protected override void OnMount()
     {
-        var inbox = _inbox = new Inbox<bool>(_ => Refresh());
-        _view = Session.Attach(() => inbox.Send(true));
         _backgrounds.SetCount(0);
         _text.SetCount(0);
+        var inbox = new Inbox<bool>(_ => Refresh());
+        _view = Session.TryAttach(() => inbox.Send(true));
+        if (_view != null)
+            _inbox = inbox;
+        else
+            inbox.Dispose();
         MountInput();
         Refresh();
     }

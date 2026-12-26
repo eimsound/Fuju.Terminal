@@ -124,6 +124,8 @@ public sealed partial class TerminalNode : ITextInputTarget
 
     private bool Shortcut(Key key, KeyModifiers mods)
     {
+        if (_view == null)
+            return false;
         var command = WindowHost!.EditingConvention == TextEditingConvention.Mac ?
             KeyModifiers.Meta : KeyModifiers.Control | KeyModifiers.Shift;
         if ((mods == command && key.EqualsIgnoringCase('c')) ||
@@ -164,7 +166,7 @@ public sealed partial class TerminalNode : ITextInputTarget
 
     private void SelectAll()
     {
-        if (Frame.Columns > 0)
+        if (_view != null && Frame.Columns > 0)
             Selection = new(new(0, 0), new(Frame.Columns - 1, Frame.History + Frame.Rows.Length - 1));
     }
 

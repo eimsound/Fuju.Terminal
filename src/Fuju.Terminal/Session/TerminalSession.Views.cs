@@ -39,12 +39,16 @@ public sealed partial class TerminalSession
     }
 
     // The callback is a wake-up on a worker. Post to the UI and pull a frame there.
-    internal Attachment Attach(Action invalidate)
+    internal Attachment Attach(Action invalidate) =>
+        TryAttach(invalidate) ?? throw new ObjectDisposedException(nameof(TerminalSession));
+
+    internal Attachment? TryAttach(Action invalidate)
     {
         ArgumentNullException.ThrowIfNull(invalidate);
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            if (_disposed != 0)
+                return null;
             var view = new Attachment(this, invalidate);
             _views.Add(view);
             return view;
@@ -264,7 +268,7 @@ public sealed partial class TerminalSession
         }
 
         internal Task SetSizeAsync(int columns, int rows, int cellWidth, int cellHeight) =>
-            owner.QueueAsync(() =>
+            UpdateViewAsync(() =>
             {
                 if (_detached)
                     return null;
@@ -272,15 +276,26 @@ public sealed partial class TerminalSession
                 size.Validate();
                 Measured = size;
                 return owner.Measure();
-            }, default);
+            });
 
-        internal Task SetFocusAsync(bool focused) => owner.QueueAsync(() =>
+        internal Task SetFocusAsync(bool focused) => UpdateViewAsync(() =>
         {
             if (_detached)
                 return null;
             Focused = focused;
             return owner.UpdateFocus();
-        }, default);
+        });
+
+        private async Task UpdateViewAsync(Func<Output?> update)
+        {
+            if (_detached || owner._disposed != 0)
+                return;
+            try
+            {
+                await owner.QueueAsync(update, default).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException) when (_detached || owner._disposed != 0) { }
+        }
 
         // Detach is synchronous. Observe failures from best-effort transport
         // updates, including shutdown racing the enqueue.

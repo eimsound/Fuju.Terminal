@@ -48,6 +48,8 @@ public sealed partial class TerminalNode : IAnimator
 
     private void Schedule()
     {
+        if (_view == null)
+            return;
         var host = WindowHost!;
         bool blink = Focused && Frame.Cursor.Visible && (_blink ?? Frame.Cursor.Blink);
         if (!blink)
@@ -130,6 +132,8 @@ public sealed partial class TerminalNode : IAnimator
     {
         protected override void PaintContent(PaintContext context)
         {
+            if (owner._view == null)
+                return;
             Highlight(context, owner._match, context.Theme.Get(TerminalTheme.Search).WithAlpha(0.48f));
             Highlight(context, owner.Selection, context.Theme.Get(TerminalTheme.Selection).WithAlpha(0.4f));
             var cursor = owner.Frame.Cursor;
