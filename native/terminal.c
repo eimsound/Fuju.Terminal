@@ -42,7 +42,7 @@ typedef struct {
 
 // Zero in a palette field means inherited or truecolor.
 enum BridgeConstants {
-    SUCCESS = GHOSTTY_SUCCESS, OUT_OF_MEMORY = GHOSTTY_OUT_OF_MEMORY,
+    SUCCESS = GHOSTTY_SUCCESS, OUT_OF_MEMORY = GHOSTTY_OUT_OF_MEMORY, INVALID_VALUE = GHOSTTY_INVALID_VALUE,
     OUT_OF_SPACE = GHOSTTY_OUT_OF_SPACE, NO_VALUE = GHOSTTY_NO_VALUE,
     PALETTE_SIZE = sizeof(((GhosttyRenderStateColors *)0)->palette) / sizeof(GhosttyColorRgb),
     PALETTE_BIAS = 1,
@@ -371,6 +371,8 @@ static GhosttyColorRgb unpack(uint32_t c) {
 }
 API int fuju_vt_colors(Engine *e, uint32_t foreground, uint32_t background, uint32_t cursor,
                        int dark, const uint32_t *palette, int count) {
+    // A partial palette overrides the leading entries of the default palette.
+    if (count < 0 || count > PALETTE_SIZE || (!palette && count)) return GHOSTTY_INVALID_VALUE;
     GhosttyColorRgb fg = unpack(foreground), bg = unpack(background), cur = unpack(cursor);
     e->dark = dark;
     TRY(SET(COLOR_FOREGROUND, &fg));

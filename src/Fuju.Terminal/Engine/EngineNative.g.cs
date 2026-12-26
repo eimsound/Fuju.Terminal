@@ -422,6 +422,7 @@ internal static unsafe partial class EngineNative
 
     internal const int Success = 0;
     internal const int OutOfMemory = -1;
+    internal const int InvalidValue = -2;
     internal const int OutOfSpace = -3;
     internal const int NoValue = -4;
     internal const int PaletteSize = 256;

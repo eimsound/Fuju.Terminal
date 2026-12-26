@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using Fuju.Testing;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -196,6 +197,33 @@ public sealed class TerminalEngineTests
         engine.Capture(frame, 0, 1);
         Assert.AreEqual(80, frame.Rows[0].Cells.Length);
     }
+
+    [TestMethod]
+    public unsafe void TheBridgeRejectsPalettesThatDoNotFit()
+    {
+        Assert.AreEqual(EngineNative.Success, EngineNative.New(out nint handle, EngineNative.Callback(&Ignore), 0,
+            12, 2, 8, 16, 100, 1 << 20, 0));
+        try
+        {
+            var palette = new uint[EngineNative.PaletteSize + 1];
+            fixed (uint* p = palette)
+            {
+                Assert.AreEqual(EngineNative.InvalidValue, EngineNative.Colors(handle, 0, 0, 0, 1, p, palette.Length));
+                Assert.AreEqual(EngineNative.InvalidValue, EngineNative.Colors(handle, 0, 0, 0, 1, p, -1));
+                Assert.AreEqual(EngineNative.Success, EngineNative.Colors(handle, 0, 0, 0, 1, p, EngineNative.PaletteSize));
+            }
+            Assert.AreEqual(EngineNative.InvalidValue, EngineNative.Colors(handle, 0, 0, 0, 1, null, 16));
+            Assert.AreEqual(EngineNative.Success, EngineNative.Colors(handle, 0, 0, 0, 1, null, 0));
+        }
+        finally
+        {
+            EngineNative.Free(handle);
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static unsafe int Ignore(nint context, EngineEvent kind, int a, int b, byte* data, nuint size,
+        byte* extra, nuint extraSize, nint request) => 0;
 
     [TestMethod]
     public void EncodersFollowTerminalModesWithoutChangingCallerBytes()
