@@ -10,11 +10,14 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <sys/sysctl.h>
 #include <util.h>
 #else
+#include <dirent.h>
 #include <pty.h>
 #endif
 #ifdef __linux__
@@ -67,6 +70,71 @@ static void reap(pid_t pid)
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
+// Read the child's descriptor table directly. A parent snapshot races other
+// threads opening files, and opendir/readdir can allocate after fork.
+#ifdef __linux__
+static int close_proc_fds(void)
+{
+    int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0)
+        return -1;
+    _Alignas(struct dirent64) char entries[4096];
+    for (;;) {
+        long n = syscall(SYS_getdents64, dir, entries, sizeof(entries));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            close(dir);
+            return (int)n;
+        }
+        for (long offset = 0; offset < n;) {
+            struct dirent64 *entry = (struct dirent64 *)(entries + offset);
+            offset += entry->d_reclen;
+            int fd = 0;
+            for (const char *p = entry->d_name; *p >= '0' && *p <= '9'; p++)
+                fd = fd * 10 + (*p - '0');
+            if (fd >= 4 && fd != dir)
+                close(fd);
+        }
+    }
+}
+#endif
+
+static int descriptor_limit(void)
+{
+#ifdef __APPLE__
+    // Darwin's soft limit can be unlimited or lower than an inherited fd.
+    int limit;
+    size_t size = sizeof(limit);
+    if (sysctlbyname("kern.maxfilesperproc", &limit, &size, NULL, 0) == 0)
+        return limit;
+#endif
+    struct rlimit files;
+    if (getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_max <= INT_MAX)
+        return (int)files.rlim_max;
+    return -1;
+}
+
+static int close_extra_fds(int limit)
+{
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, 4U, UINT_MAX, 0U) == 0)
+        return 0;
+#endif
+#ifdef __linux__
+    if (close_proc_fds() == 0)
+        return 0;
+#endif
+    // Never silently truncate the scan and pass high descriptors to exec.
+    if (limit < 4 || limit > 1024 * 1024) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    for (int i = 4; i < limit; i++)
+        close(i);
+    return 0;
+}
+
 API int pty_available(void)
 {
     int fd = posix_openpt(O_RDWR | O_NOCTTY);
@@ -88,11 +156,7 @@ API int pty_start(const char *path, char *const argv[], char *const env[],
     if (error)
         goto close_status;
 
-    long limit = sysconf(_SC_OPEN_MAX);
-    if (limit < 0 || limit > INT_MAX) {
-        error = EINVAL;
-        goto close_wake;
-    }
+    int limit = descriptor_limit();
 
     struct sigaction action = { .sa_handler = SIG_DFL };
     sigemptyset(&action.sa_mask);
@@ -116,11 +180,8 @@ API int pty_start(const char *path, char *const argv[], char *const env[],
                 goto failed;
             status[1] = 3;
         }
-#if defined(__linux__) && defined(SYS_close_range)
-        if (syscall(SYS_close_range, 4U, UINT_MAX, 0U) < 0)
-#endif
-            for (int i = 4; i < limit; i++)
-                close(i);
+        if (close_extra_fds(limit) < 0)
+            goto failed;
 
         if (!cwd || chdir(cwd) == 0)
             execve(path, argv, env);
