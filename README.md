@@ -22,6 +22,12 @@ dotnet restore --source "$TERMINAL_PACKAGES" --source https://api.nuget.org/v3/i
 Apple targets also need compatible Fuju packages for the platform. Check their availability before
 targeting macOS or iOS.
 
+Android, iOS and the web support stream and feed-only sessions. Local shells require a desktop.
+With Fuju `0.1.0-preview.32`, build each Android APK separately with `-r android-arm64` or
+`-r android-x64`. A combined `RuntimeIdentifiers` build without `-r` omits both native libraries.
+On the web, the .NET `browser-wasm` loader starts the app with the terminal engine linked into the
+runtime. See [mobile and browser builds](docs/building.md#mobile-and-browser-applications).
+
 Import the factories in your window or component.
 
 ```csharp
@@ -61,8 +67,8 @@ retained row count can exceed the row budget.
 All sessions require the native terminal engine. Local process support also requires a Unix pseudoterminal
 (PTY) on Linux or macOS, or a Windows pseudoconsole. Check `LocalPty.IsSupported` before offering a shell.
 A launch can still fail, for example if the executable is missing. The
-[desktop sample](samples/TerminalSample) keeps its
-log available when the PTY is unavailable or the shell fails to start.
+[sample](samples/TerminalSample) keeps its log available when the PTY is unavailable or the shell
+fails to start.
 
 ```csharp
 static TerminalSession? OpenShell(string directory) =>

@@ -64,6 +64,33 @@ dotnet workload install wasm-tools
 bash build/wasm.sh
 ```
 
+## Mobile and browser applications
+
+Android, iOS and the web support only stream sessions (`TerminalSession.FromStream`) and
+feed-only sessions (`FeedAsync`). Local PTYs are unavailable.
+
+With Fuju `0.1.0-preview.32`, pass one runtime identifier explicitly per APK. From the Android
+application directory, build each ABI separately.
+
+```sh
+dotnet build -c Debug -r android-arm64
+dotnet build -c Debug -r android-x64
+```
+
+Pass the same `-r` option when publishing. A combined `RuntimeIdentifiers` build without `-r`
+omits both `libfuju_native.so` and `libfuju_terminal.so` from the APK.
+
+After building the browser archive, run the same linkage check as CI from the repository root.
+
+```sh
+dotnet build samples/TerminalSample -c Debug -r browser-wasm
+```
+
+The untrimmed build resolves the terminal's native imports by linking `fuju_terminal.a` into
+`dotnet.native.wasm`. To run the sample, use `dotnet publish samples/TerminalSample -c Debug -r browser-wasm`
+and serve `artifacts/publish/TerminalSample/debug/wwwroot/` over HTTP on localhost. Fuju.Web starts
+the app through the .NET `dotnet.js` loader. Await session operations to keep the browser event loop free.
+
 ## Pack and release
 
 `dotnet pack src/Fuju.Terminal -c Release` writes one dev package and its symbols under
