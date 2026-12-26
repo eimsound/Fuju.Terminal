@@ -1,0 +1,124 @@
+using System.ComponentModel;
+using System.Text;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace Fuju.Terminal.Tests;
+
+[TestClass]
+public sealed class LocalPtyTests
+{
+    [TestMethod]
+    public async Task TerminalResizesAndDrainsOutputThroughExit()
+    {
+        Assert.IsTrue(LocalPty.IsSupported);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        bool windows = OperatingSystem.IsWindows();
+        await using var terminal = LocalPty.Start(new()
+        {
+            FileName = windows ? "cmd.exe" : "/bin/sh",
+            Arguments = windows ? ["/d", "/q"] :
+                ["-c", "stty -echo; stty size; read line; stty size; printf '%s|%s|%s' \"$line\" \"$1\" \"$VALUE\"; exit 37",
+                 "sh", "a 'quote'"],
+            Columns = 92,
+            Rows = 28,
+            Environment = { ["VALUE"] = "two words" }
+        });
+        Assert.IsTrue(terminal.ProcessId > 0);
+        Assert.IsTrue(terminal.ShellIntegrationState == ShellIntegrationState.Unsupported);
+        var output = new Output(terminal, token);
+        if (!windows)
+            await output.UntilAsync("28 92");
+        await terminal.ResizeAsync(115, 41, 9, 18, token);
+        await terminal.WriteAsync(Encoding.UTF8.GetBytes(windows ? "echo %VALUE%\rexit 37\r" : "input\r"), token);
+        await output.DrainAsync();
+        Assert.AreEqual(37, await terminal.ExitCode.WaitAsync(token));
+        if (!windows)
+            StringAssert.Contains(output.Text, "41 115");
+        StringAssert.Contains(output.Text, windows ? "two words" : "input|a 'quote'|two words");
+    }
+
+    [TestMethod]
+    public async Task BlockedOperationsCancelAndDisposalReapsTheChild()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        bool windows = OperatingSystem.IsWindows();
+        await using var terminal = LocalPty.Start(new()
+        {
+            FileName = windows ? "cmd.exe" : "/bin/sh",
+            Arguments = windows ? ["/q", "/d", "/c", "echo ready & set /p X="] :
+                ["-c", "stty raw -echo; printf ready; exec sleep 60"]
+        });
+        var output = new Output(terminal, token);
+        await output.UntilAsync("ready");
+        using var cancel = new CancellationTokenSource();
+        if (!windows)
+        {
+            var write = terminal.WriteAsync(new byte[1024 * 1024], cancel.Token).AsTask();
+            Assert.IsFalse(write.IsCompleted);
+            cancel.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => write.WaitAsync(token));
+        }
+        else
+        {
+            cancel.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                terminal.WriteAsync(new byte[1], cancel.Token).AsTask());
+        }
+
+        var draining = output.DrainAsync();
+        await terminal.DisposeAsync().AsTask().WaitAsync(token);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => draining);
+        Assert.IsTrue(terminal.ExitCode.IsCompletedSuccessfully);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => terminal.ReadAsync(new byte[1]).AsTask());
+    }
+
+    [TestMethod]
+    public async Task ExecFailureIsDistinctFromExit127()
+    {
+        bool windows = OperatingSystem.IsWindows();
+        Assert.Throws<Win32Exception>(() => LocalPty.Start(new()
+        {
+            FileName = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))
+        }));
+        await using var terminal = LocalPty.Start(new()
+        {
+            FileName = windows ? "cmd.exe" : "/bin/sh",
+            Arguments = windows ? ["/d", "/c", "exit 127"] : ["-c", "exit 127"]
+        });
+        Assert.AreEqual(127, await terminal.ExitCode.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    internal sealed class Output(ITerminalTransport terminal, CancellationToken token)
+    {
+        private readonly byte[] _buffer = new byte[4096];
+        private readonly StringBuilder _text = new();
+        internal string Text => _text.ToString();
+
+        internal async Task UntilAsync(string marker)
+        {
+            while (!Text.Contains(marker, StringComparison.Ordinal))
+                if (!await ReadAsync())
+                    Assert.Fail($"EOF before {marker}. Output: {Text}");
+        }
+
+        internal async Task DrainAsync()
+        {
+            while (await ReadAsync()) { }
+        }
+
+        private async Task<bool> ReadAsync()
+        {
+            int n = await terminal.ReadAsync(_buffer, token);
+            if (n == 0)
+                return false;
+            int start = Math.Max(0, _text.Length - 3);
+            _text.Append(Encoding.UTF8.GetString(_buffer, 0, n));
+            // Interactive editors query cursor position before accepting input.
+            if (_text.ToString(start, _text.Length - start).Contains("\u001b[6n", StringComparison.Ordinal))
+                await terminal.WriteAsync("\u001b[1;1R"u8.ToArray(), token);
+            return true;
+        }
+    }
+}
