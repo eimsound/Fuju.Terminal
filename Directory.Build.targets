@@ -1,0 +1,9 @@
+<Project>
+  <!-- Project references do not carry NuGet's buildTransitive imports. -->
+  <PropertyGroup>
+    <_TerminalProjectPath>$([MSBuild]::MakeRelative('$(MSBuildThisFileDirectory)', '$(MSBuildProjectDirectory)').Replace('\', '/'))</_TerminalProjectPath>
+    <FujuTerminalNativeDir>$(MSBuildThisFileDirectory)native/out</FujuTerminalNativeDir>
+  </PropertyGroup>
+  <Import Project="src/Fuju.Terminal/build/Fuju.Terminal.targets"
+          Condition="$(_TerminalProjectPath.StartsWith('tests/')) or $(_TerminalProjectPath.StartsWith('samples/'))" />
+</Project>
