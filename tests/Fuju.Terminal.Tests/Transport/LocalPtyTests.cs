@@ -99,9 +99,9 @@ public sealed class LocalPtyTests
         private readonly StringBuilder _text = new();
         internal string Text => _text.ToString();
 
-        internal async Task UntilAsync(string marker)
+        internal async Task UntilAsync(string marker, int start = 0)
         {
-            while (!Text.Contains(marker, StringComparison.Ordinal))
+            while (Text.IndexOf(marker, start, StringComparison.Ordinal) < 0)
                 if (!await ReadAsync())
                     Assert.Fail($"EOF before {marker}. Output: {Text}");
         }

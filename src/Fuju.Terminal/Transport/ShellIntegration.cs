@@ -39,7 +39,8 @@ internal sealed class ShellIntegration : IDisposable
                         string restore = env.TryGetValue("ZDOTDIR", out string? original)
                             ? "export ZDOTDIR='" + original.Replace("'", "'\\''") + "'"
                             : "unset ZDOTDIR";
-                        Write(".zshenv", restore + "\n" + Zsh);
+                        Write(".zshenv", "__term_dir=$ZDOTDIR\n" + restore + "\n" + ZshEnv);
+                        Write(".zshrc", Zsh);
                         env["ZDOTDIR"] = _directory!.FullName;
                         return args;
                     case "fish" when !OperatingSystem.IsWindows():
@@ -66,7 +67,7 @@ internal sealed class ShellIntegration : IDisposable
 
     private string Write(string name, string script)
     {
-        _directory = Directory.CreateTempSubdirectory();
+        _directory ??= Directory.CreateTempSubdirectory();
         string path = Path.Combine(_directory.FullName, name);
         File.WriteAllText(path, script.ReplaceLineEndings("\n"));
         return path;
@@ -102,7 +103,11 @@ internal sealed class ShellIntegration : IDisposable
         """ + "\n" + ReportDirectory + "\n" + """
         __term_before_prompt() {
             local result=$?
-            if [[ ${__term_started-} ]]; then printf '\033]133;D;%d\007' "$result"; fi
+            if [[ ${__term_ready-} ]]; then
+                unset __term_ready
+            elif [[ ${__term_started-} ]]; then
+                printf '\033]133;D;%d\007' "$result"
+            fi
             __term_started=1
             return "$result"
         }
@@ -112,6 +117,7 @@ internal sealed class ShellIntegration : IDisposable
             local end='\[\e]133;B\a\]'
             [[ $PS1 == *"$end" ]] || PS1+="$end"
         }
+        __term_arm=''
         if (( BASH_VERSINFO[0] > 4 || BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4 )); then
             PS0+='\e]133;C\a'
         elif [[ -z $(trap -p DEBUG) ]]; then
@@ -122,16 +128,34 @@ internal sealed class ShellIntegration : IDisposable
                 fi
             }
             trap __term_debug DEBUG
+            __term_arm=$'\n__term_ready=1'
         fi
         if (( BASH_VERSINFO[0] > 5 || BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1 )); then
             PROMPT_COMMAND=(__term_before_prompt "${PROMPT_COMMAND[@]}" __term_prompt)
         else
-            PROMPT_COMMAND=$'__term_before_prompt\n'"${PROMPT_COMMAND-}"$'\n__term_prompt\n__term_ready=1'
+            PROMPT_COMMAND=$'__term_before_prompt\n'"${PROMPT_COMMAND-}"$'\n__term_prompt'"$__term_arm"
         fi
+        unset __term_arm
+        """;
+
+    // Install the prompt hooks after .zshrc, including when .zshenv moves it.
+    private const string ZshEnv = """
+        if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then source "${ZDOTDIR-$HOME}/.zshenv"; fi
+        if [[ -o interactive && -o rcs ]]; then
+            if (( ${+ZDOTDIR} )); then __term_zdotdir=$ZDOTDIR; fi
+            ZDOTDIR=$__term_dir
+        fi
+        unset __term_dir
         """;
 
     private const string Zsh = """
-        if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then source "${ZDOTDIR-$HOME}/.zshenv"; fi
+        if (( ${+__term_zdotdir} )); then
+            ZDOTDIR=$__term_zdotdir
+            unset __term_zdotdir
+        else
+            unset ZDOTDIR
+        fi
+        if [[ -r ${ZDOTDIR-$HOME}/.zshrc ]]; then source "${ZDOTDIR-$HOME}/.zshrc"; fi
         """ + "\n" + ReportDirectory + "\n" + """
         __term_precmd() {
             local result=$?
@@ -155,7 +179,8 @@ internal sealed class ShellIntegration : IDisposable
         if string match -rq '^[1-3]\.' $version
             function fish_prompt
                 set -l text (__term_user_prompt | string collect -N)
-                printf '\e]7;file://%s\a\e]133;A\a%s\e]133;B\a' (string escape --style=url "$PWD") "$text"
+                set -l path (string escape --style=url "$PWD" | string replace -ai '%2F' /)
+                printf '\e]7;file://%s\a\e]133;A\a%s\e]133;B\a' "$path" "$text"
             end
             function __term_preexec --on-event fish_preexec
                 printf '\e]133;C\a'
@@ -173,6 +198,7 @@ internal sealed class ShellIntegration : IDisposable
         """;
 
     private const string PowerShell = """
+        $global:__termRunning = $false
         $global:__termPrompt = $function:prompt
         $global:__termRead = $function:PSConsoleHostReadLine
         if ($global:__termRead) {
@@ -185,9 +211,9 @@ internal sealed class ShellIntegration : IDisposable
         }
         function global:prompt {
             $ok = $?
-            $code = if ($ok) { 0 } elseif ($global:LASTEXITCODE) { $global:LASTEXITCODE } else { 1 }
-            $text = & $global:__termPrompt
             if ($global:__termRunning) {
+                $last = $ExecutionContext.SessionState.PSVariable.GetValue('global:LASTEXITCODE', 0)
+                $code = if ($ok) { 0 } elseif ($last) { $last } else { 1 }
                 [Console]::Write("`e]133;D;$code`a")
                 $global:__termRunning = $false
             }
@@ -195,7 +221,11 @@ internal sealed class ShellIntegration : IDisposable
                 $uri = [Uri]::new($PWD.ProviderPath).AbsoluteUri
                 [Console]::Write("`e]7;$uri`a")
             }
-            return "`e]133;A`a$text`e]133;B`a"
+            [Console]::Write("`e]133;A`a")
+            # Restore $? for the user's prompt without adding to $Error.
+            if (!$ok) { Write-Error 'Command failed' -ErrorAction Ignore }
+            $text = & $global:__termPrompt
+            return "$text`e]133;B`a"
         }
         """;
 }
