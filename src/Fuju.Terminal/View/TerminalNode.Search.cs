@@ -14,8 +14,13 @@ public sealed partial class TerminalNode
     /// <summary>Find and reveal the next match, yielding to UI work during long scans.</summary>
     /// <remarks>Call on the UI thread. A newer search or detachment stops this search and returns false.
     /// Canceling the token leaves the previous highlight and scroll position intact.</remarks>
-    public Task<bool> SearchAsync(string text, bool backwards = false, CancellationToken cancellationToken = default) =>
-        SearchCore(text, backwards, true, cancellationToken).AsTask();
+    public Task<bool> SearchAsync(string text, bool backwards = false, CancellationToken cancellationToken = default)
+    {
+        // A window opened outside App.Run only installs its UI context inside a scope.
+        return WindowHost is { } host ? host.RootScope.Run(Start) : Start();
+
+        Task<bool> Start() => SearchCore(text, backwards, true, cancellationToken).AsTask();
+    }
 
     private void StopSearch()
     {

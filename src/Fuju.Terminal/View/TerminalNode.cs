@@ -80,9 +80,18 @@ public sealed partial class TerminalNode : Node
     }
 
     // Event callbacks cannot return the task to Fuju. Keep the original handler across detach.
-    private async void Observe(Task operation)
+    private void Observe(Task operation)
     {
-        var handler = _error;
+        if (operation.IsCompletedSuccessfully)
+            return;
+        if (Scope.CurrentScope == null && WindowHost is { } host)
+            host.RootScope.Run(() => AwaitOperation(operation, _error));
+        else
+            AwaitOperation(operation, _error);
+    }
+
+    private static async void AwaitOperation(Task operation, Action<Exception>? handler)
+    {
         try
         {
             await operation;
@@ -163,7 +172,9 @@ public sealed partial class TerminalNode : Node
     private bool CanWrite => _view != null && !_readOnly && IsEffectivelyEnabled && Session.CanWrite;
 
     /// <summary>Paste clipboard text using the program's current paste mode.</summary>
-    public async Task PasteAsync()
+    public Task PasteAsync() => WindowHost?.RootScope.Run(PasteCoreAsync) ?? Task.CompletedTask;
+
+    private async Task PasteCoreAsync()
     {
         int version = _pasteVersion;
         if (CanWrite && WindowHost?.Clipboard is { } clipboard &&
