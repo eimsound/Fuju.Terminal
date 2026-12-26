@@ -45,8 +45,13 @@ jobs:
       - run: dotnet build Fuju.Terminal.slnx -c Release
       - name: Link the desktop sample with Native AOT
         run: dotnet publish samples/TerminalSample -c Release -p:PublishAot=true
+      - name: Install shells for the integration tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zsh fish
       - name: Test and reject skips
         shell: bash
+        env:
+          FUJU_TERMINAL_TEST_SHELLS: ${{ runner.os == 'Linux' && 'zsh fish' || '' }}
         run: |
           log="$RUNNER_TEMP/test.log"
           dotnet test --project tests/Fuju.Terminal.Tests -c Release --no-build 2>&1 | tee "$log"

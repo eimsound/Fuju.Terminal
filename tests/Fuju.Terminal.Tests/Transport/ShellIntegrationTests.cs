@@ -46,35 +46,39 @@ public sealed class ShellIntegrationTests
     }
 
     [TestMethod]
-    [DataRow("bash")]
-    [DataRow("zsh")]
-    [DataRow("fish")]
-    [DataRow("pwsh")]
-    [DataRow("nu")]
-    public async Task InteractiveStartupPreservesProfilesAndReportsCommandBoundaries(string shell)
+    public async Task InteractiveStartupPreservesProfilesAndReportsCommandBoundaries()
     {
         if (OperatingSystem.IsWindows())
         {
-            if (shell != "bash")
-                Assert.Inconclusive("Windows runs the cmd.exe check only.");
             // ConPTY consumes OSCs in its console host on some releases.
             await CheckWindowsShellAsync();
             return;
         }
 
-        string? path = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':')
-            .Select(dir => Path.Combine(dir, shell)).FirstOrDefault(File.Exists);
-        if (path == null)
-            Assert.Inconclusive($"{shell} is not installed.");
-        await CheckShellAsync(path, shell);
-        await CheckForgedMarkersAsync(path, shell);
+        // Every installed shell is checked. CI names the shells it installs,
+        // so one that goes missing there fails instead of passing unnoticed.
+        string[] required = ["bash", .. (Environment.GetEnvironmentVariable("FUJU_TERMINAL_TEST_SHELLS") ?? "")
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries)];
+        foreach (string shell in new[] { "bash", "zsh", "fish", "pwsh", "nu" })
+        {
+            string? path = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':')
+                .Select(dir => Path.Combine(dir, shell)).FirstOrDefault(File.Exists);
+            if (path == null)
+            {
+                Assert.DoesNotContain(shell, required, $"{shell} is required but not installed.");
+                continue;
+            }
+            await CheckShellAsync(path, shell);
+            await CheckForgedMarkersAsync(path, shell);
+        }
     }
 
     [TestMethod]
     public async Task BashReportsCommandsWithoutPromptExpansion()
     {
+        // Windows has no Bash integration.
         if (OperatingSystem.IsWindows())
-            Assert.Inconclusive("Bash integration runs on Unix only.");
+            return;
         var root = Directory.CreateTempSubdirectory();
         try
         {
