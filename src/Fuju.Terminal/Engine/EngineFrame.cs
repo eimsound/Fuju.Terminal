@@ -1,63 +1,20 @@
-using System.Runtime.InteropServices;
-
 namespace Fuju.Terminal;
-
-[Flags]
-internal enum EngineStyle : uint
-{
-    Bold = 1, Italic = 2, Faint = 4, Blink = 8, Inverse = 16, Invisible = 32, Strikethrough = 64, Overline = 128
-}
-
-internal enum EngineUnderline { None, Single, Double, Curly, Dotted, Dashed }
-internal enum EngineWidth { Narrow, Wide, SpacerTail, SpacerHead }
-internal enum EngineSemantic { Output, Input, Prompt }
-internal enum EngineCursorShape { Bar, Block, Underline, Hollow }
-internal enum EngineImageKind { Virtual, Relative, Fixed }
-internal enum EngineLayer { BelowBackground, BelowText, AboveText }
-internal enum EnginePixelFormat { Rgb, Rgba, Png, GrayAlpha, Gray }
 
 // All colors are opaque ARGB. Zero means inherit the terminal default, or the
 // text color for an underline. Apply inverse and invisible when composing.
-[StructLayout(LayoutKind.Sequential)]
-internal struct EngineCell
+internal partial struct EngineCell
 {
-    internal uint Scalar;
-    internal int First, Count;
-    internal uint Foreground, Background, UnderlineColor;
-    private uint _flags;
-    internal EngineWidth Width;
-    internal EngineSemantic Semantic;
-    private uint _metadata;
-
-    internal readonly bool HasHyperlink => (_metadata & 1) != 0;
-    internal readonly int ForegroundIndex => (int)((_metadata >> 1) & 511) - 1;
-    internal readonly int BackgroundIndex => (int)((_metadata >> 10) & 511) - 1;
-    internal readonly int UnderlineIndex => (int)((_metadata >> 19) & 511) - 1;
+    internal readonly bool HasHyperlink => (_metadata & EngineNative.LinkMask) != 0;
+    internal readonly int ForegroundIndex => PaletteIndex(EngineNative.FgShift);
+    internal readonly int BackgroundIndex => PaletteIndex(EngineNative.BgShift);
+    internal readonly int UnderlineIndex => PaletteIndex(EngineNative.UlShift);
     internal readonly bool IsImagePlaceholder => Scalar == 0x10EEEE;
-    internal readonly EngineStyle Style => (EngineStyle)(_flags & 255);
-    internal readonly EngineUnderline Underline => (EngineUnderline)((_flags >> 8) & 7);
-}
+    internal readonly EngineStyle Style => (EngineStyle)(_flags & EngineNative.StyleMask);
+    internal readonly EngineUnderline Underline =>
+        (EngineUnderline)((_flags & EngineNative.UnderlineMask) >> EngineNative.UnderlineShift);
 
-[StructLayout(LayoutKind.Sequential)]
-internal readonly struct EnginePlacement
-{
-    internal readonly ulong Generation;
-    internal readonly uint ImageId, PlacementId;
-    internal readonly EngineImageKind Kind;
-    internal readonly EngineLayer Layer;
-    internal readonly int Z, Column, Row;
-    internal readonly uint Columns, Rows, OffsetX, OffsetY, Width, Height;
-    internal readonly uint SourceX, SourceY, SourceWidth, SourceHeight;
-    private readonly uint _reserved;
-}
-
-[StructLayout(LayoutKind.Sequential)]
-internal readonly struct EngineImage
-{
-    internal readonly ulong Generation;
-    internal readonly uint Width, Height;
-    internal readonly EnginePixelFormat Format;
-    internal readonly int ByteCount;
+    private readonly int PaletteIndex(int shift) =>
+        (int)((_metadata >> shift) & EngineNative.IndexMask) - EngineNative.PaletteBias;
 }
 
 internal readonly struct EngineCursor(int x, int y, bool visible, bool blink, EngineCursorShape shape,
@@ -146,7 +103,7 @@ internal sealed class EngineFrame
         Foreground = f->Foreground;
         Background = f->Background;
         Cursor = new(f->X, f->Y, f->Visible != 0, f->Blink != 0, f->Shape, f->Tail != 0, f->Password != 0, f->CursorColor);
-        NextAnimationMs = f->NextMs == ulong.MaxValue ? null : f->NextMs;
+        NextAnimationMs = f->NextMs == unchecked((ulong)EngineNative.NoAnimation) ? null : f->NextMs;
         PlacementsGeneration = f->Generation;
         _dirtyCount = f->Dirty;
         for (int i = 0; i < _dirtyCount; i++)

@@ -1,7 +1,8 @@
 # Building fuju_terminal
 
-Run from the repository root with Zig 0.17.1, a POSIX shell, curl, tar, patch and
-sha256sum or shasum. The first build downloads the source and the Zig packages.
+Run from the repository root with Zig 0.17.1, Python 3.9 or newer, a POSIX
+shell, curl, tar, patch and sha256sum or shasum. The first build downloads the
+source and the Zig packages.
 For example, on Linux x64 run
 
 ```sh
@@ -37,8 +38,13 @@ comes from the commit tagged `vt-1.1.0`. The script checks the source archive's
 SHA-256 and supplies the release version through Ghostty's `LIB_VERSION` file.
 Zig verifies the dependency hashes in the pinned source. The source cache key
 includes the patch hash. To update the engine, change the commit, digest and
-version together, review the patch and notices, and check the managed enums
-against the headers.
+version together, review the patch and notices, and regenerate the bindings.
+
+Each native build checks the committed `EngineNative.g.cs`. After editing the
+bridge ABI or updating Ghostty, run `sh native/build.sh --generate` and commit
+the result. `bindings.py` uses Zig's Clang and the Python standard library to
+read the exported functions, callback, records and constants from `terminal.c`
+and the pinned headers. Normal .NET builds use the checked-in bindings directly.
 
 The patch selects the static library without configuring app and test targets.
 The build disables optional C++ SIMD dependencies. Wuffs uses its portable
