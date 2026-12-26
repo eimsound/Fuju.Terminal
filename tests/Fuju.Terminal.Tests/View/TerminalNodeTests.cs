@@ -185,6 +185,31 @@ public sealed class TerminalNodeTests
     }
 
     [TestMethod]
+    public async Task PalettesStayLocalToEachViewAndYieldToHighContrast()
+    {
+        await using var session = new TerminalSession(FixedGrid());
+        await session.FeedAsync("\e[97mbright");
+        using var ui = UITest.Mount(() => UI.Column(
+            TerminalUI.Terminal(session).Theme(TerminalPalette.Dracula.Apply).Grow().TestId("dark"),
+            TerminalUI.Terminal(session).Theme(TerminalPalette.CatppuccinLatte.Apply).Grow().TestId("light")),
+            new TestOptions { PaintsIntoSink = true });
+        var dark = ui.FindByTestId<TerminalNode>("dark");
+        var light = ui.FindByTestId<TerminalNode>("light");
+        ui.SetThemeMode(ThemeMode.Light);
+        Assert.AreEqual(Color.Hex(0x282A36), dark.EffectiveTheme.Get(TerminalTheme.Background));
+        StringAssert.Contains(ui.Sink.Describe(dark.Children[3]), "color=rgba(1,1,1,1)");
+        StringAssert.Contains(ui.Sink.Describe(light.Children[3]), "color=rgba(0.424,0.435,0.522,1)");
+
+        ui.SetThemeMode(ThemeMode.HighContrast);
+        Assert.AreSame(ui.Theme, dark.EffectiveTheme);
+        Assert.AreSame(ui.Theme, light.EffectiveTheme);
+        ui.SetThemeMode(ThemeMode.Dark);
+        Assert.AreEqual(Color.Hex(0xEFF1F5), light.EffectiveTheme.Get(TerminalTheme.Background));
+        Assert.AreEqual(Color.White, dark.EffectiveTheme.Get(TerminalTheme.Ansi(15)));
+        ui.Audit();
+    }
+
+    [TestMethod]
     public async Task TrueColorBypassesTheAnsiTokenEvenAtTheSameDefaultRgb()
     {
         await using var session = new TerminalSession(FixedGrid());

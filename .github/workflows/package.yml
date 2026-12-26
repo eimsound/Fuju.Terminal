@@ -120,6 +120,8 @@ jobs:
           diff -r native/out "$RUNNER_TEMP/check/out"
           cmp src/Fuju.Terminal/build/Fuju.Terminal.targets "$RUNNER_TEMP/check/buildTransitive/Fuju.Terminal.targets"
           cmp native/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/check/THIRD-PARTY-NOTICES.txt"
+          cmp NOTICE "$RUNNER_TEMP/check/NOTICE"
+          cmp LICENSE "$RUNNER_TEMP/check/LICENSE"
           for lib in "$RUNNER_TEMP/check"/out/*-android/*.so; do
             readelf -lW "$lib" | awk '$1 == "LOAD" { seen=1; if ($NF != "0x4000") bad=1 } END { exit (!seen || bad) }'
           done

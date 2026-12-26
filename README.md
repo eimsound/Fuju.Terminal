@@ -86,7 +86,43 @@ environment. Set an entry in `LocalPtyOptions.Environment` to null to remove it.
 Use Shift+Page Up and Shift+Page Down to scroll. Hold Shift while selecting text when the program tracks
 the mouse. Copy and paste use Ctrl+Shift+C and Ctrl+Shift+V, or Command+C and Command+V on macOS.
 `ReadOnly()` keeps selection, scrolling and copying available while blocking input from that view.
-Use `TerminalTheme` tokens to customise the default colours and the 16 ANSI palette entries.
+
+### Choose a colour scheme
+
+By default the terminal follows the window theme. Apply a palette to one view or a whole subtree.
+Two views can share a session and use different colours.
+
+```csharp
+Terminal(session).Theme(TerminalPalette.Dracula.Apply);
+```
+
+To follow the window's light and dark modes, choose a palette from the inherited theme.
+Both examples keep the window colours in high contrast.
+
+```csharp
+Terminal(session).Theme(t => (t.IsDark
+    ? TerminalPalette.CatppuccinMocha
+    : TerminalPalette.CatppuccinLatte).Apply(t));
+```
+
+For a picker, enumerate `TerminalPalette.All` and display each palette's `Name`.
+
+| Family | Properties on `TerminalPalette` |
+| --- | --- |
+| Catppuccin | `CatppuccinFrappe`, `CatppuccinLatte`, `CatppuccinMacchiato`, `CatppuccinMocha` |
+| Dracula | `Dracula` |
+| Gruvbox | `GruvboxDark`, `GruvboxLight` |
+| Nord | `Nord` |
+| Rosé Pine | `RosePine`, `RosePineDawn`, `RosePineMoon` |
+| Solarized | `SolarizedDark`, `SolarizedLight` |
+| Tokyo Night | `TokyoNight`, `TokyoNightDay`, `TokyoNightMoon`, `TokyoNightStorm` |
+
+Palettes set the `TerminalTheme` foreground, background, cursor, selection, search and 16 ANSI
+colour tokens. Search follows ANSI yellow. Program-specified true colour stays intact. To tune
+individual tokens, use `theme.With` on the result of `Apply` outside high contrast.
+
+The package includes [NOTICE](NOTICE) with the palette sources, revisions and MIT notices, and
+[LICENSE](LICENSE) with the Apache 2.0 terms. Keep both files with redistributions.
 
 ### Connect a stream or remote program
 

@@ -1,2 +1,65 @@
 Fuju.Terminal
 Copyright 2026 Tryanks
+
+Terminal colour schemes
+-----------------------
+
+Fuju.Terminal maps the foreground, background, cursor and ANSI colours of the
+following schemes to TerminalTheme. Selection uses a translucent tint. Search
+uses each scheme's ANSI yellow. The sources below identify the versions used.
+
+Apache License, Version 2.0 (see LICENSE)
+
+Tokyo Night, Day, Moon and Storm by Folke Lemaitre and contributors
+Adapted from the Ghostty themes in tokyonight.nvim. The Night variant is
+named Tokyo Night here. The original VS Code theme is credited below.
+https://github.com/folke/tokyonight.nvim/tree/590951094a8f0b422b17c45788500fd719de86aa/extras/ghostty
+
+MIT License
+
+Catppuccin Frappé, Latte, Macchiato and Mocha for WezTerm
+Copyright (c) 2021 Catppuccin
+https://github.com/catppuccin/wezterm/tree/b1a81bae74d66eaae16457f2d8f151b5bd4fe5da/dist
+
+Dracula for Ghostty
+Copyright (c) 2023 Dracula Theme
+https://github.com/dracula/ghostty/blob/b0e64590232331d9837c82cc1c5138e11ea39f76/dracula
+
+Gruvbox Dark and Light by Pavel Pertsev (morhetz), from the Ghostty collection
+Copyright (c) 2011 to Present Mark Badolato (collection)
+https://github.com/morhetz/gruvbox/tree/ef8864bb42bf244f0295d1c5a403b27e3d139695
+https://github.com/mbadolato/iTerm2-Color-Schemes/tree/a2c9cece16eee4ebbb5b8381c0a459dad302acf4/ghostty
+
+Nord for Alacritty
+Copyright (c) 2016-present Sven Greb <development@svengreb.de> (https://www.svengreb.de)
+https://github.com/nordtheme/alacritty/blob/9949642f3903e8fcb62bfc03f09410e3d78440c2/src/nord.yaml
+
+Rosé Pine, Dawn and Moon for Ghostty
+Copyright (c) Rosé Pine
+https://github.com/rose-pine/ghostty/tree/0ed1d24ea1baba810dd3381eeee4648b1edb3720/dist
+
+Solarized Dark and Light for Xresources, with base01 as the selection tint
+Copyright (c) 2011 Ethan Schoonover
+https://github.com/altercation/solarized/blob/62f656a02f93c5190a8753159e34b385588d5ff3/xresources/solarized
+
+Tokyo Night for VS Code
+Copyright (c) 2018-present Enkia
+https://github.com/enkia/tokyo-night-vscode-theme/tree/7c0f11eaef322f293621ca7befe462214b7ea468
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
