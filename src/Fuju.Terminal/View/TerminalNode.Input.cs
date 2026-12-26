@@ -1,0 +1,253 @@
+using System.Text;
+using Fuju.Editing;
+using Fuju.Input;
+using Fuju.Platform;
+
+namespace Fuju.Terminal;
+
+public sealed partial class TerminalNode : ITextInputTarget
+{
+    private readonly HashSet<KeyCode> _sentKeys = [];
+    private KeyEvent? _pendingKey;
+    private bool _composing;
+    private string _composition = "";
+    private float _imeX, _imeWidth;
+    private static readonly WindowExtensionSlot<InputObserver> s_observer = new();
+    private InputObserver? _observer;
+
+    private void ConfigureInput()
+    {
+        this.OnFocusChanged(FocusChanged).OnControlKeyDown(KeyDown).OnKeyUp(KeyUp)
+            .OnPointerPressed(Press).OnPointerMoved(Hover).OnScroll(Scroll);
+    }
+
+    private void MountInput()
+    {
+        _observer = WindowHost!.GetOrCreateExtension(s_observer, static () => new InputObserver());
+    }
+
+    private void UnmountInput()
+    {
+        if (_observer?.Active == this)
+            _observer.Active = null;
+        if (_observer?.Pressed == this)
+            _observer.Pressed = null;
+        _observer = null;
+        ClearInput();
+    }
+
+    private sealed class InputObserver : WindowInputObserver
+    {
+        internal TerminalNode? Active;
+        internal TerminalNode? Pressed;
+
+        public override void OnFocusChanged(bool focused) => Active?.ReportFocus(focused);
+
+        public override void OnPointer(in PointerEvent pointerEvent)
+        {
+            if (Pressed is { } view && pointerEvent.PointerId == view._pointerId)
+                view.Track(pointerEvent);
+        }
+    }
+
+    private void FocusChanged(bool focused)
+    {
+        if (_observer == null)
+            return;
+        if (focused)
+            _observer.Active = this;
+        else if (_observer.Active == this)
+            _observer.Active = null;
+        ReportFocus(focused && WindowHost!.IsFocused);
+    }
+
+    private void ReportFocus(bool focused)
+    {
+        if (!focused || _readOnly)
+            ClearInput();
+        if (_view != null)
+            _ = _view.SetFocusAsync(focused && !_readOnly);
+        ResetBlink();
+    }
+
+    private void ClearInput()
+    {
+        _sentKeys.Clear();
+        _pendingKey = null;
+        _composing = false;
+        _composition = "";
+        _imeX = _imeWidth = 0;
+    }
+
+    private void KeyDown(KeyEventArgs args)
+    {
+        _pendingKey = null;
+        if (_reserve?.Invoke(args.Event) == true || _composing || args.Key.Named is NamedKey.Dead or NamedKey.Process)
+            return;
+        var mods = args.Modifiers & (KeyModifiers)15;
+        if (Shortcut(args.Key, mods))
+        {
+            args.Handled = true;
+            return;
+        }
+        if (!CanWrite)
+            return;
+
+        // Printable keys belong to the input method until the platform commits
+        // text. Keep the physical key so Kitty can still encode that commit.
+        if (args.Key.IsCharacter && ((mods & ~KeyModifiers.Shift) == 0 ||
+            (mods & (KeyModifiers.Control | KeyModifiers.Alt)) == (KeyModifiers.Control | KeyModifiers.Alt) ||
+            (args.EditingConvention == TextEditingConvention.Mac && (mods & ~KeyModifiers.Shift) == KeyModifiers.Alt)))
+        {
+            _pendingKey = args.Event;
+            return;
+        }
+
+        SendKey(args.Event, args.Key.IsCharacter ? char.ConvertFromUtf32(args.Key.CodePoint) : "");
+        args.Handled = true;
+    }
+
+    private bool Shortcut(Key key, KeyModifiers mods)
+    {
+        var command = WindowHost!.EditingConvention == TextEditingConvention.Mac ?
+            KeyModifiers.Meta : KeyModifiers.Control | KeyModifiers.Shift;
+        if ((mods == command && key.EqualsIgnoringCase('c')) ||
+            (mods == KeyModifiers.Control && key.Named == NamedKey.Insert))
+        {
+            _ = CopyAsync();
+            return true;
+        }
+        if ((mods == command && key.EqualsIgnoringCase('v')) ||
+            (mods == KeyModifiers.Shift && key.Named == NamedKey.Insert))
+        {
+            _ = PasteAsync();
+            return true;
+        }
+        if (mods == command && key.EqualsIgnoringCase('a'))
+        {
+            SelectAll();
+            return true;
+        }
+        if (mods == KeyModifiers.Shift)
+        {
+            switch (key.Named)
+            {
+                case NamedKey.PageUp: ScrollBy(Frame.Rows.Length); return true;
+                case NamedKey.PageDown: ScrollBy(-Frame.Rows.Length); return true;
+                case NamedKey.Home: ScrollBy(Frame.History); return true;
+                case NamedKey.End: ScrollToBottom(); return true;
+            }
+        }
+        if (key == Key.Escape && mods == 0 && (Selection != null || _match != null))
+        {
+            Selection = null;
+            Search("");
+            return true;
+        }
+        return false;
+    }
+
+    private void SelectAll()
+    {
+        if (Frame.Columns > 0)
+            Selection = new(new(0, 0), new(Frame.Columns - 1, Frame.History + Frame.Rows.Length - 1));
+    }
+
+    private void BeginInput()
+    {
+        if (ScrollOffset != 0)
+            ScrollToBottom();
+        if (Selection != null)
+            Selection = null;
+        ResetBlink();
+    }
+
+    private void SendKey(KeyEvent key, string text, KeyModifiers consumed = default)
+    {
+        BeginInput();
+        _sentKeys.Add(key.Code);
+        _ = Session.KeyAsync(key.Code, key.Modifiers, text,
+            key.IsRepeat ? EngineKeyAction.Repeat : EngineKeyAction.Press, Unshifted(key), consumed, false);
+    }
+
+    private static uint Unshifted(KeyEvent key) => key.Key.IsCharacter ?
+        (uint)Rune.ToLowerInvariant(new Rune(key.Key.CodePoint)).Value : 0;
+
+    private void KeyUp(KeyEventArgs args)
+    {
+        if (_pendingKey?.Code == args.Code)
+            _pendingKey = null;
+        if (!_sentKeys.Remove(args.Code) || !CanWrite)
+            return;
+        _ = Session.KeyAsync(args.Code, args.Modifiers, "", EngineKeyAction.Release, Unshifted(args.Event), default, false);
+        args.Handled = true;
+    }
+
+    TextInputPurpose ITextInputTarget.Purpose =>
+        _view?.Frame.Cursor.Password == true ? TextInputPurpose.Password : TextInputPurpose.MultilineText;
+
+    Rect ITextInputTarget.CaretBounds => CursorCell.Offset(_origin.X + _imeX, _origin.Y);
+
+    void ITextInputTarget.OnTextInput(ReadOnlySpan<char> text)
+    {
+        var key = _pendingKey;
+        _pendingKey = null;
+        if (!CanWrite || text.IsEmpty)
+            return;
+        if (!_composing && key is { } pressed)
+            SendKey(pressed, text.ToString(), pressed.Modifiers & (KeyModifiers.Shift | KeyModifiers.Control | KeyModifiers.Alt));
+        else
+        {
+            BeginInput();
+            _ = Session.SendTextAsync(text.ToString());
+        }
+    }
+
+    void ITextInputTarget.OnCompositionStart()
+    {
+        _pendingKey = null;
+        _composing = CanWrite;
+    }
+
+    void ITextInputTarget.OnCompositionUpdate(ReadOnlySpan<char> text, int selectionStart, int selectionLength)
+    {
+        if (!CanWrite || WindowHost == null)
+            return;
+        _composing = true;
+        // Keep the input method's UTF-16 offsets without shaping image placeholders.
+        _composition = text.ToString().Replace("\U0010EEEE", "  ", StringComparison.Ordinal);
+        text = _composition;
+        int start = Math.Clamp(selectionStart, 0, text.Length);
+        int length = Math.Clamp(selectionLength, 0, text.Length - start);
+        _imeX = Advance(text[..start]);
+        _imeWidth = Advance(text.Slice(start, length));
+        _overlay.InvalidatePaint();
+    }
+
+    private float Advance(ReadOnlySpan<char> text)
+    {
+        if (text.IsEmpty)
+            return 0;
+        Shape(WindowHost!.TextSystem, text, 0);
+        return _buffer.RunWidths[0];
+    }
+
+    void ITextInputTarget.OnCompositionEnd()
+    {
+        _composing = false;
+        _composition = "";
+        _imeX = _imeWidth = 0;
+        _overlay.InvalidatePaint();
+    }
+
+    bool ITextInputTarget.OnTextCommand(TextCommand command, bool extendSelection)
+    {
+        switch (command)
+        {
+            case TextCommand.Copy: _ = CopyAsync(); return true;
+            case TextCommand.Paste: _ = PasteAsync(); return true;
+            case TextCommand.SelectAll: SelectAll(); return true;
+            default: return false;
+        }
+    }
+}

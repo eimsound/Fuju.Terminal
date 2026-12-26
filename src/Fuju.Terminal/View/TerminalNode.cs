@@ -1,0 +1,171 @@
+using Fuju.Platform;
+using Fuju.Styling;
+using Fuju.Theming;
+
+namespace Fuju.Terminal;
+
+/// <summary>Factories for terminal views.</summary>
+public static class TerminalUI
+{
+    /// <summary>Creates a view of a host-owned session. The session can outlive this view.</summary>
+    public static TerminalNode Terminal(TerminalSession session) => new(session);
+}
+
+/// <summary>A focusable terminal viewport with independent selection and scrollback.</summary>
+public sealed partial class TerminalNode : Node
+{
+    private static readonly Style s_style = new Style().TextStyle(ThemeTextStyles.Code)
+        .Background(TerminalTheme.Background).Foreground(TerminalTheme.Foreground)
+        .Disabled(static style => style.Opacity(0.6f));
+
+    private TerminalSession.Attachment? _view;
+    private Inbox<bool>? _inbox;
+    private TerminalSelection? _selection;
+    private bool _readOnly, _copyOnSelect;
+    private Func<KeyEvent, bool>? _reserve;
+    private Action<string>? _link;
+    private TerminalCursorShape _shape;
+    private bool? _blink;
+
+    /// <summary>Creates a view. Mounting attaches it to the session and unmounting releases the attachment.</summary>
+    public TerminalNode(TerminalSession session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        Session = session;
+        _backgrounds = new(this, true);
+        _text = new(this, false);
+        _overlay = new(this);
+        AddChild(new ImagePlane(this, EngineLayer.BelowBackground));
+        AddChild(_backgrounds);
+        AddChild(new ImagePlane(this, EngineLayer.BelowText));
+        AddChild(_text);
+        AddChild(new ImagePlane(this, EngineLayer.AboveText));
+        AddChild(_overlay);
+        this.Style(s_style).Clip().Focusable().AccessibleName("Terminal");
+        foreach (var child in Children)
+            child.Clip();
+        ConfigureInput();
+    }
+
+    /// <summary>The host-owned terminal displayed here.</summary>
+    public TerminalSession Session { get; }
+
+    /// <summary>Prevent input to the program while retaining local navigation and copying.</summary>
+    public TerminalNode ReadOnly(bool value = true)
+    {
+        _readOnly = value;
+        if (_view != null)
+            ReportFocus(Focused);
+        InvalidateSemantics();
+        return this;
+    }
+
+    /// <summary>Copy completed pointer selections to the clipboard.</summary>
+    public TerminalNode CopyOnSelect(bool value = true)
+    {
+        _copyOnSelect = value;
+        return this;
+    }
+
+    /// <summary>Leave matching key events to the host before checking local shortcuts or sending input.</summary>
+    public TerminalNode ReserveKey(Func<KeyEvent, bool>? predicate)
+    {
+        _reserve = predicate;
+        return this;
+    }
+
+    /// <summary>Request host confirmation on Ctrl or Command click. The target is untrusted and never opened by the control.</summary>
+    public TerminalNode OnHyperlinkRequested(Action<string>? confirm)
+    {
+        _link = confirm;
+        return this;
+    }
+
+    /// <summary>Override the cursor shape and optionally the program's blink setting.</summary>
+    public TerminalNode CursorShape(TerminalCursorShape shape, bool? blink = null)
+    {
+        _shape = shape;
+        _blink = blink;
+        ResetBlink();
+        return this;
+    }
+
+    /// <summary>Distance from the live screen in rows.</summary>
+    public int ScrollOffset => _view is { Frame: var f } ? f.History - f.Top : 0;
+
+    /// <summary>Scroll towards history by a positive number of rows, or towards the bottom by a negative number.</summary>
+    public void ScrollBy(int rows) => Refresh((int)Math.Clamp((long)ScrollOffset + rows, 0, int.MaxValue));
+
+    /// <summary>Follow new output.</summary>
+    public void ScrollToBottom() => Refresh(0);
+
+    /// <summary>Selection in absolute buffer coordinates, or null to clear it.</summary>
+    public TerminalSelection? Selection
+    {
+        get => _selection;
+        set
+        {
+            if (_view is not { } view)
+                return;
+            if (value != null && (!Contains(value.Start) || !Contains(value.End)))
+                throw new ArgumentOutOfRangeException(nameof(value));
+            view.Selection = value;
+            _selection = view.Selection;
+            _overlay.InvalidatePaint();
+            InvalidateSemantics();
+
+            bool Contains(TerminalPoint point) => (uint)point.Column < view.Frame.Columns &&
+                (uint)point.Row < view.Frame.History + view.Frame.Rows.Length;
+        }
+    }
+
+    /// <summary>Selected text with soft wraps joined.</summary>
+    public string SelectedText => _view?.SelectedText() ?? "";
+
+    /// <summary>Copy the selection, returning whether the clipboard accepted it.</summary>
+    public async Task<bool> CopyAsync() =>
+        WindowHost?.Clipboard is { } clipboard && SelectedText is { Length: > 0 } text &&
+        await clipboard.SetTextAsync(text);
+
+    private bool CanWrite => !_readOnly && IsEffectivelyEnabled && Session.CanWrite;
+
+    /// <summary>Paste clipboard text using the program's current paste mode.</summary>
+    public async Task PasteAsync()
+    {
+        if (CanWrite && _view is { } view && WindowHost?.Clipboard is { } clipboard &&
+            await clipboard.GetTextAsync() is { Length: > 0 } text && view == _view && CanWrite)
+        {
+            ScrollToBottom();
+            await Session.PasteAsync(text);
+        }
+    }
+
+    /// <inheritdoc/>
+    protected override void OnMount()
+    {
+        var inbox = _inbox = new Inbox<bool>(_ => Refresh());
+        _view = Session.Attach(() => inbox.Send(true));
+        _backgrounds.SetCount(0);
+        _text.SetCount(0);
+        MountInput();
+        Refresh();
+    }
+
+    /// <inheritdoc/>
+    protected override void OnUnmount()
+    {
+        UnmountInput();
+        StopTimers();
+        ClearImages();
+        _measured = default;
+        _accessible = null;
+        _selection = null;
+        _match = null;
+        _query = "";
+        _wheelX = _wheelY = 0;
+        _inbox?.Dispose();
+        _inbox = null;
+        _view?.Dispose();
+        _view = null;
+    }
+}
