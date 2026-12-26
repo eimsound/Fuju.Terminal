@@ -1,0 +1,78 @@
+namespace Fuju.Terminal;
+
+/// <summary>How attached views share a terminal grid.</summary>
+public enum TerminalResizePolicy
+{
+    /// <summary>Use the first attached view with a measured size.</summary>
+    Primary,
+    /// <summary>Use the smallest width and height across measured views.</summary>
+    Smallest,
+    /// <summary>Only the host resizes the grid.</summary>
+    Manual
+}
+
+/// <summary>Initial dimensions, storage limits and protocol permissions for a session.</summary>
+public sealed class TerminalSessionOptions
+{
+    /// <summary>Initial width in columns.</summary>
+    public int Columns { get; init; } = 80;
+    /// <summary>Initial height in rows.</summary>
+    public int Rows { get; init; } = 24;
+    /// <summary>Initial cell width in pixels.</summary>
+    public int CellWidth { get; init; } = 8;
+    /// <summary>Initial cell height in pixels.</summary>
+    public int CellHeight { get; init; } = 16;
+    /// <summary>Scrollback row budget. The engine evicts whole pages, so more rows can remain.</summary>
+    public int HistoryLines { get; init; } = 10000;
+    /// <summary>Native scrollback budget in bytes.</summary>
+    public int HistoryBytes { get; init; } = 64 << 20;
+    /// <summary>Native image storage budget in bytes.</summary>
+    public int ImageBytes { get; init; } = 10_000_000;
+    /// <summary>How measured view sizes affect this session.</summary>
+    public TerminalResizePolicy ResizePolicy { get; init; }
+    /// <summary>Accept text writes to the standard clipboard for asynchronous delivery to the host.</summary>
+    public bool AllowClipboardWrite { get; init; }
+    /// <summary>Allow optional terminal queries such as device and cursor status reports.</summary>
+    public bool AllowQueries { get; init; }
+}
+
+/// <summary>Zero-based cell in the retained grid. Row zero is the oldest retained row.</summary>
+public readonly struct TerminalPoint(int column, int row) : IEquatable<TerminalPoint>
+{
+    /// <summary>Zero-based column.</summary>
+    public int Column { get; } = column;
+    /// <summary>Zero-based row.</summary>
+    public int Row { get; } = row;
+    /// <inheritdoc/>
+    public bool Equals(TerminalPoint other) => Column == other.Column && Row == other.Row;
+    /// <inheritdoc/>
+    public override bool Equals(object? obj) => obj is TerminalPoint other && Equals(other);
+    /// <inheritdoc/>
+    public override int GetHashCode() => HashCode.Combine(Column, Row);
+}
+
+/// <summary>Inclusive endpoints of a linear or rectangular selection.</summary>
+public sealed record TerminalSelection(TerminalPoint Start, TerminalPoint End, bool Rectangle = false);
+
+/// <summary>Evidence of shell integration, independent of the launcher's configured policy.</summary>
+public enum ShellIntegrationConfidence
+{
+    /// <summary>No integration detected.</summary>
+    None,
+    /// <summary>Startup hooks installed, awaiting shell output.</summary>
+    Injected,
+    /// <summary>The shell emitted semantic command markers.</summary>
+    Observed
+}
+
+/// <summary>An OSC 133 command with its retained plain text output. Exit status may be absent.</summary>
+public sealed record TerminalCommand(long Id, string Command, string Output, int? ExitCode, bool Truncated);
+
+/// <summary>Latest OSC progress report. States 1 to 4 mean normal, error, indeterminate and paused.</summary>
+public sealed record TerminalProgress(int State, int Percent);
+
+/// <summary>Untrusted notification text supplied by the program.</summary>
+public sealed record TerminalNotification(string Title, string Body);
+
+/// <summary>An unrecognized OSC or APC payload, without delimiters.</summary>
+public sealed record TerminalSequence(bool IsOsc, ReadOnlyMemory<byte> Payload, bool Truncated, bool BellTerminated);
