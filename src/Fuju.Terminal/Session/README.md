@@ -41,7 +41,7 @@ clipboard. Unknown OSC and APC payloads are available through `ReadUnknownSequen
   view-owned Fuju inbox. Pull once on mount and after each wake-up. Wake-ups coalesce
   until the next pull.
 * On the UI thread call `attachment.Capture()`. A false result leaves the old frame
-  in place during synchronized output. The session wakes views on release or after
+  and its pixel metrics in place during synchronized output. The session wakes views on release or after
   150 ms. The attachment owns its managed `Frame` until the next successful capture.
   Read dirty rows, cursor and placements directly. Schedule additional pulls for
   `NextAnimationMs` using `Environment.TickCount64`. Use `CopyPixels` with the placement
@@ -57,7 +57,9 @@ clipboard. Unknown OSC and APC payloads are available through `ReadUnknownSequen
 * Use `SetFocusAsync` per attachment. Session focus is the union of attached views.
   Check `CanWrite` and forward keys to `session.KeyAsync` with layout text and consumed
   modifiers. Use `MouseAsync` with pixel coordinates relative to the grid in the
-  session's cell metrics. Read `Mode` and `Frame.MouseTracking` to route gestures.
+  captured grid's pixel metrics. Use `attachment.CellWidth` and `attachment.CellHeight`
+  for this conversion and for Kitty placement, even if a secondary view uses different
+  font metrics. Read `Mode` and `Frame.MouseTracking` to route gestures.
   Use `SendTextAsync` for committed text and `PasteAsync` after any host confirmation.
 
 ## Replay

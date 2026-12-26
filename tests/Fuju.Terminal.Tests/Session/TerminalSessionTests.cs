@@ -165,6 +165,22 @@ public sealed class TerminalSessionTests
     }
 
     [TestMethod]
+    public async Task CellMetricsBelongToTheCapturedGridUntilTheNextPull()
+    {
+        await using var session = new TerminalSession(new TerminalSessionOptions
+        {
+            ResizePolicy = TerminalResizePolicy.Manual, CellWidth = 9, CellHeight = 17
+        });
+        using var view = session.Attach(() => { });
+        await view.SetSizeAsync(40, 12, 6, 11);
+        Assert.IsTrue(view.Capture());
+        await session.ResizeAsync(60, 20, 12, 24);
+        Assert.AreEqual((80, 9, 17), (view.Frame.Columns, view.CellWidth, view.CellHeight));
+        Assert.IsTrue(view.Capture());
+        Assert.AreEqual((60, 12, 24), (view.Frame.Columns, view.CellWidth, view.CellHeight));
+    }
+
+    [TestMethod]
     [DataRow(TerminalResizePolicy.Manual, 80, 24)]
     [DataRow(TerminalResizePolicy.Primary, 50, 20)]
     [DataRow(TerminalResizePolicy.Smallest, 40, 20)]

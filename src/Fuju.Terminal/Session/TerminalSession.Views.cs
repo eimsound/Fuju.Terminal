@@ -96,6 +96,8 @@ public sealed partial class TerminalSession
         internal Size? Measured;
         internal bool Focused;
         internal EngineFrame Frame { get; } = new();
+        internal int CellWidth { get; private set; }
+        internal int CellHeight { get; private set; }
 
         internal void Wake()
         {
@@ -127,6 +129,8 @@ public sealed partial class TerminalSession
                 }
                 if (!owner._engine.Capture(Frame, Math.Max(0, offset), (ulong)Environment.TickCount64, owner._forceCapture))
                     return false;
+                CellWidth = owner._size.CellWidth;
+                CellHeight = owner._size.CellHeight;
                 if (!Frame.Alternate)
                     Top = Frame.Top == Frame.History ? null : new(Frame, new(0, Frame.Top));
                 return true;
