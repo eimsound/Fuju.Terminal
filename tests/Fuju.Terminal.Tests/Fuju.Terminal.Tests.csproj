@@ -2,12 +2,12 @@
 
   <PropertyGroup>
     <IsPackable>false</IsPackable>
-    <_FujuNativeRid>$(RuntimeIdentifier)</_FujuNativeRid>
-    <_FujuNativeRid Condition="'$(_FujuNativeRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</_FujuNativeRid>
+    <TerminalTestRid>$(RuntimeIdentifier)</TerminalTestRid>
+    <TerminalTestRid Condition="'$(TerminalTestRid)' == ''">$(NETCoreSdkPortableRuntimeIdentifier)</TerminalTestRid>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Fuju.Native.$(_FujuNativeRid)" Version="$(FujuVersion)" />
+    <PackageReference Include="Fuju.Native.$(TerminalTestRid)" Version="$(FujuVersion)" />
     <PackageReference Include="Fuju.Testing" Version="$(FujuVersion)" />
     <ProjectReference Include="../../src/Fuju.Terminal/Fuju.Terminal.csproj" />
   </ItemGroup>

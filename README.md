@@ -90,7 +90,9 @@ the mouse. Copy and paste use Ctrl+Shift+C and Ctrl+Shift+V, or Command+C and Co
 ### Choose a colour scheme
 
 By default the terminal follows the window theme. Apply a palette to one view or a whole subtree.
-Two views can share a session and use different colours.
+Two views can share a session and use different colours. The first view to paint supplies the
+session's palette and light or dark setting for program queries. Another painted view takes over
+when it detaches. Explicit OSC colour changes apply across views until the program resets them.
 
 ```csharp
 Terminal(session).Theme(TerminalPalette.Dracula.Apply);
@@ -142,7 +144,8 @@ A stream has no resize channel and reports status zero at EOF. For remote resize
 `ITerminalTransport` and pass it to `new TerminalSession(transport)`. Your application establishes and
 authenticates the connection. Read output to EOF even after the peer exits, write each buffer in full, forward
 `ResizeAsync` and expose the peer's status through `ExitCode`. Duplex connections must support concurrent
-reads and writes. Cancellation or disposal should unblock I/O. A borrowed stream that ignores cancellation
+reads, writes and resize. Set `CanWrite` to false for a read-only peer. Set `ReportsProcessExit` to true
+if process exit can arrive before EOF. Cancellation or disposal should unblock I/O. A borrowed stream that ignores cancellation
 can still have a pending operation after shutdown.
 
 ### Automate a session
@@ -164,6 +167,10 @@ static async Task<TerminalCommand?> PrintDirectoryAsync()
     return shell.Commands.LastOrDefault();
 }
 ```
+
+`TerminalCommand.Source` identifies OSC 133, a protocol any program can emit. Injected shell hooks do
+not authenticate the sender. Use prompt waits for coordination only. Never treat a prompt or exit
+marker as authorization to run a command or disclose data.
 
 The prompt count prevents the second wait from accepting the first prompt. Automatic shell integration
 tries startup hooks for known interactive shells. Set `ShellIntegration` to `ShellIntegrationMode.Off` to
@@ -210,15 +217,18 @@ processes are needed. The application decides which sessions to show in tabs, pa
   operations started by the view. Without a handler these exceptions propagate on the UI thread.
   Await operations you start yourself and handle their exceptions at the call site.
 - For a connected session, await `Completion` to drain remaining output and observe read failures. Inspect
-  `ExitCode` and the final grid before disposal. A feed-only session has no reader to wait for.
+  `ExitCode` and the final grid before disposal. A local process can report exit before the last bytes
+  arrive. After exit, 150 ms without output ends the drain even if a descendant kept the PTY open.
+  A feed-only session has no reader to wait for.
 - `Dispose()` requests shutdown. Await `DisposeAsync()` when teardown must finish before proceeding. The
   session owns its transport and closes its stream unless you set `leaveOpen: true`. Disposing a local PTY
-  terminates a running child.
-- Query replies are off by default. Enable `AllowQueries` only for a peer that should receive them. Treat
+  terminates a running child. On Unix the shell has 250 ms to handle SIGHUP before forced termination.
+- `StartLocal` answers terminal queries by default so interactive shells can request the cursor position.
+  Other connections default to no replies. Set `AllowQueries` explicitly to change this. Treat
   titles, working directories, notifications and links as untrusted program output. The view passes links
   to `OnHyperlinkRequested` for the host to validate and confirm.
 - User copy and paste are separate from program clipboard requests. Program reads require an explicit
-  `SetClipboardReadSnapshot` value. Revoke it with null. To handle program writes, opt into
+  `SetClipboardReadSnapshot` value for each read. Revoke an unused value with null. To handle program writes, opt into
   `AllowClipboardWrite` and consume `ReadClipboardWritesAsync`. The host decides whether to apply them.
   Use `ReserveKey` to leave paste shortcuts to the host if it needs to confirm a paste first.
 

@@ -32,6 +32,7 @@
     <TerminalFile Include="@(TerminalTarget->'../../native/out/%(Identity)/%(Archive)')" />
     <TerminalFile Include="@(TerminalTarget->'../../native/out/%(Identity)/linker-args.txt')" />
     <TerminalFile Include="@(TerminalTarget->WithMetadataValue('Android', 'true')->'../../native/out/%(Identity)/libfuju_terminal.so')" />
+    <TerminalFile Remove="../../native/out/x86_64-linux-android/libfuju_terminal.a" />
     <None Include="@(TerminalFile->Exists())" Pack="true" Visible="false" />
   </ItemGroup>
 

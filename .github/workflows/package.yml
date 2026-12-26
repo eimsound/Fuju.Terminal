@@ -74,6 +74,13 @@ jobs:
         with:
           global-json-file: global.json
 
+      - name: Install LLVM archive tools
+        if: "!endsWith(matrix.target, '-emscripten')"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-19
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+
       - name: Compile the archive
         run: |
           python3 -c 'import sys; sys.version_info >= (3, 9) or sys.exit("Binding verification requires Python 3.9 or later")'

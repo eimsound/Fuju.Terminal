@@ -43,6 +43,8 @@ jobs:
           name: native-${{ matrix.target }}
           path: native/out
       - run: dotnet build Fuju.Terminal.slnx -c Release
+      - name: Link the desktop sample with Native AOT
+        run: dotnet publish samples/TerminalSample -c Release -p:PublishAot=true
       - name: Test and reject skips
         shell: bash
         run: |
