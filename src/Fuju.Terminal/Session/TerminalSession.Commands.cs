@@ -5,7 +5,7 @@ public sealed partial class TerminalSession
     private ShellIntegrationConfidence _confidence;
     private readonly Queue<TerminalCommand> _commands = new();
     private int _retained;
-    private TerminalCommand? _active;
+    private TerminalCommand? _active, _beforeAlternate;
     private long _nextCommand, _promptCount;
     private bool _atPrompt;
     private TaskCompletionSource<long>? _nextPrompt;
@@ -71,7 +71,17 @@ public sealed partial class TerminalSession
         while (!bytes.IsEmpty)
         {
             _replyingToClipboard = false;
-            bytes = bytes[_engine.WriteUntilBoundary(bytes)..];
+            // The main screen cursor is unavailable once the alternate screen is active,
+            // so record the command output just before a full-screen program takes over.
+            int write = bytes.Length;
+            if (_active != null && _outputStart.IsSet && !_engine.Alternate && AlternateScreenEntry(bytes) is >= 0 and var entry)
+            {
+                if (entry == 0)
+                    _beforeAlternate = CurrentCommand();
+                else
+                    write = entry;
+            }
+            bytes = bytes[_engine.WriteUntilBoundary(bytes[..write])..];
             if (_size.Columns != _engine.Columns)
             {
                 _size = _size with { Columns = _engine.Columns };
@@ -128,6 +138,7 @@ public sealed partial class TerminalSession
                 _engine.Clear(ref _input);
                 TrackCursor(ref _outputStart);
                 _active = new(++_nextCommand, command, "", null, false);
+                _beforeAlternate = null;
                 break;
             case EngineEvent.CommandEnd:
                 _atPrompt = false;
@@ -137,10 +148,37 @@ public sealed partial class TerminalSession
         }
     }
 
+    // Offset of the first CSI ? Pm h that switches to the alternate screen (modes 47, 1047 or 1049), or -1.
+    private static int AlternateScreenEntry(ReadOnlySpan<byte> bytes)
+    {
+        int offset = 0;
+        while (bytes[offset..].IndexOf("\e[?"u8) is >= 0 and var found)
+        {
+            int start = offset + found, i = start + 3, mode = 0;
+            bool entry = false;
+            for (; i < bytes.Length && (char.IsAsciiDigit((char)bytes[i]) || bytes[i] == ';'); i++)
+            {
+                if (bytes[i] == ';')
+                {
+                    entry |= mode is 47 or 1047 or 1049;
+                    mode = 0;
+                }
+                else
+                    mode = Math.Min(mode * 10 + bytes[i] - '0', 100_000);
+            }
+            if (i < bytes.Length && bytes[i] == 'h' && (entry || mode is 47 or 1047 or 1049))
+                return start;
+            offset = start + 3;
+        }
+        return -1;
+    }
+
     private TerminalCommand? CurrentCommand()
     {
-        if (_active == null || !_outputStart.IsSet || _outputStart.Alternate != _engine.Alternate)
+        if (_active == null || !_outputStart.IsSet)
             return _active;
+        if (_outputStart.Alternate != _engine.Alternate)
+            return _beforeAlternate ?? _active;
         var output = UntilCursor(_outputStart, out bool truncated);
         return _active with { Output = output, Truncated = truncated };
     }
@@ -156,7 +194,7 @@ public sealed partial class TerminalSession
             var old = _commands.Dequeue();
             _retained -= old.Command.Length + old.Output.Length;
         }
-        _active = null;
+        _active = _beforeAlternate = null;
         _engine.Clear(ref _outputStart);
         _dirty = true;
     }

@@ -387,6 +387,20 @@ public sealed class TerminalSessionTests
     }
 
     [TestMethod]
+    public async Task ActiveCommandKeepsMainScreenOutputWhileAFullScreenProgramRuns()
+    {
+        await using var session = new TerminalSession(new TerminalSessionOptions { Columns = 20, Rows = 4 });
+        await session.FeedAsync("\e]133;A\a$ \e]133;B\atop\r\n\e]133;C\aloading\r\n");
+        string before = session.ActiveCommand!.Output;
+        StringAssert.Contains(before, "loading");
+        await session.FeedAsync("\e[?25l\e[?1;1049hfull screen");
+        Assert.AreEqual(before, session.ActiveCommand!.Output);
+        await session.FeedAsync("\e]133;D;3\a");
+        Assert.AreEqual(before, session.Commands[^1].Output);
+        Assert.AreEqual(3, session.Commands[^1].ExitCode);
+    }
+
+    [TestMethod]
     public void DisposalReachesObserversOfARunningSession()
     {
         var session = new TerminalSession(new Connection());
