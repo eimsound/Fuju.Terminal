@@ -6,11 +6,21 @@ process, run a local shell, or connect a stream or transport your application su
 
 ## Use the package
 
-From a .NET 11 application that uses `Fuju.Sdk`, add a compatible version of the terminal package.
+`Fuju.Terminal` is not yet available on nuget.org. [Build from source](#build) for your target and run
+`dotnet pack src/Fuju.Terminal -c Release` from this repository. The dev package includes the native
+targets present in `native/out/`.
+
+In a .NET 11 application using the `Fuju.Sdk` version in [global.json](global.json), set
+`TERMINAL_PACKAGES` to the absolute path of this repository's `artifacts/package/release/` directory.
+Add the local package and restore its Fuju dependencies from nuget.org.
 
 ```sh
-dotnet package add Fuju.Terminal --prerelease
+dotnet package add Fuju.Terminal@0.1.0-dev --no-restore
+dotnet restore --source "$TERMINAL_PACKAGES" --source https://api.nuget.org/v3/index.json
 ```
+
+Apple targets also need compatible Fuju packages for the platform. Check their availability before
+targeting macOS or iOS.
 
 Import the factories in your window or component.
 
@@ -51,7 +61,7 @@ retained row count can exceed the row budget.
 All sessions require the native terminal engine. Local process support also requires a Unix pseudoterminal
 (PTY) on Linux or macOS, or a Windows pseudoconsole. Check `LocalPty.IsSupported` before offering a shell.
 A launch can still fail, for example if the executable is missing. The
-[desktop sample](https://github.com/eimsound/Fuju.Terminal/tree/main/samples/TerminalSample) keeps its
+[desktop sample](samples/TerminalSample) keeps its
 log available when the PTY is unavailable or the shell fails to start.
 
 ```csharp
@@ -135,9 +145,12 @@ static Node Split(TerminalSession session) =>
     ).Gap(8);
 ```
 
-Each view has its own selection, search and scroll position. Call `Search` again to advance, or
-`ScrollToBottom()` to follow output. All views share one grid. Set `TerminalSessionOptions.ResizePolicy`
-when creating the session.
+Each view has its own selection, search and scroll position. On the UI thread, call
+`await view.SearchAsync(text, cancellationToken: token)` to reveal a match without blocking UI work
+during long scans. Repeat to advance or pass an empty string to clear the highlight. The search
+returns `false` if another search starts or the view detaches. Use `ScrollToBottom()` to follow output.
+
+All views share one grid. Set `TerminalSessionOptions.ResizePolicy` when creating the session.
 
 | Policy | How the session chooses the grid |
 | --- | --- |
@@ -149,8 +162,11 @@ Mounting a view attaches it. Unmounting releases that attachment. With no measur
 its size and the session continues running. Keep sessions in the host for as long as their output or
 processes are needed. The application decides which sessions to show in tabs, panes or windows.
 
-### Shutdown and permissions
+### Errors, shutdown and permissions
 
+- Register `Terminal(session).OnError(handler)` to handle failures in input, clipboard, focus and resize
+  operations started by the view. Without a handler these exceptions propagate on the UI thread.
+  Await operations you start yourself and handle their exceptions at the call site.
 - For a connected session, await `Completion` to drain remaining output and observe read failures. Inspect
   `ExitCode` and the final grid before disposal. A feed-only session has no reader to wait for.
 - `Dispose()` requests shutdown. Await `DisposeAsync()` when teardown must finish before proceeding. The
@@ -166,15 +182,20 @@ processes are needed. The application decides which sessions to show in tabs, pa
 
 ## Build
 
-Install the .NET 11 SDK and run these commands from the repository root.
+Install the .NET 11 SDK and the [native build tools](native/README.md). The tests and sample need
+the native engine. Run `sh native/build.sh <triple>` for the host before building the solution.
+For example, on Linux x64 run these commands from the repository root.
 
 ```sh
+sh native/build.sh x86_64-unknown-linux-gnu
 dotnet restore Fuju.Terminal.slnx
 dotnet build Fuju.Terminal.slnx -c Release --no-restore
 ```
 
 The solution builds the library, its MSTest project and the sample under `artifacts/`. All use Fuju packages from nuget.org
 at the version of `Fuju.Sdk` in `global.json`. No separate Fuju checkout is required.
+See [Building Fuju.Terminal](docs/building.md) for other targets, tests and packaging, and
+[Axiomatic design](docs/axiomatic-design.md) for the boundaries between components.
 
 ## Run the sample
 
@@ -187,5 +208,4 @@ coloured UTF-8 output into the read-only view. Enter `exit` in the shell to see 
 
 ## Licence
 
-[Apache License 2.0](https://github.com/eimsound/Fuju.Terminal/blob/main/LICENSE).
-See [NOTICE](https://github.com/eimsound/Fuju.Terminal/blob/main/NOTICE).
+[Apache License 2.0](LICENSE). See [NOTICE](NOTICE).
