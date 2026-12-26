@@ -179,6 +179,25 @@ public sealed class TerminalEngineTests
     }
 
     [TestMethod]
+    public void ColumnModeChangesReachFramesTextAndMouseEncoding()
+    {
+        using var engine = new TerminalEngine(80, 3, 8, 16);
+        engine.Write("\e[?40h\e[?3h\e[?1000h\e[?1006h\e[121G!"u8);
+        Assert.AreEqual(132, engine.Columns);
+        var frame = new EngineFrame();
+        engine.Capture(frame, 0, 0);
+        Assert.AreEqual(132, frame.Rows[0].Cells.Length);
+        Assert.AreEqual((uint)'!', frame.Rows[0].Cells[120].Scalar);
+        Assert.AreEqual(new string(' ', 120) + "!", engine.ScreenText().TrimEnd());
+        Assert.IsTrue(engine.EncodeMouse(EngineMouseAction.Press, EngineButton.Left, 120 * 8 + 1, 1)
+            .SequenceEqual("\e[<0;121;1M"u8));
+        engine.Write("\e[?3l"u8);
+        Assert.AreEqual(80, engine.Columns);
+        engine.Capture(frame, 0, 1);
+        Assert.AreEqual(80, frame.Rows[0].Cells.Length);
+    }
+
+    [TestMethod]
     public void EncodersFollowTerminalModesWithoutChangingCallerBytes()
     {
         using var engine = new TerminalEngine(20, 5, 8, 16);

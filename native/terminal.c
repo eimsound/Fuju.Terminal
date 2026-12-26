@@ -292,6 +292,16 @@ typedef struct {
     int32_t columns, history, x, y, pending_wrap, alternate;
 } GridInfo;
 
+// DECCOLM changes the column count while parsing. Every entry point that can
+// change it refreshes the cached size used by rows, text areas and the mouse.
+static int sync_columns(Engine *e) {
+    uint16_t cols;
+    TRY(GET(COLS, &cols));
+    if (cols == e->size.columns) return GHOSTTY_SUCCESS;
+    e->size.columns = cols;
+    return ghostty_mouse_encoder_reset(e->mouse);
+}
+
 // Query the active grid without moving the viewport or consuming dirty rows.
 API int fuju_vt_grid(Engine *e, GridInfo *grid) {
     uint16_t cols, x, y;
@@ -305,10 +315,6 @@ API int fuju_vt_grid(Engine *e, GridInfo *grid) {
     TRY(GET(SCROLLBACK_ROWS, &history));
     TRY(GET(ACTIVE_SCREEN, &screen));
     if (history > INT32_MAX - e->size.rows) return GHOSTTY_LIMIT_EXCEEDED;
-    if (cols != e->size.columns) {
-        e->size.columns = cols;
-        TRY(ghostty_mouse_encoder_reset(e->mouse));
-    }
     *grid = (GridInfo){cols, (int32_t)history, x, y, wrap, screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE};
     return GHOSTTY_SUCCESS;
 }
@@ -316,6 +322,7 @@ API int fuju_vt_grid(Engine *e, GridInfo *grid) {
 API int fuju_vt_write(Engine *e, const uint8_t *bytes, size_t len, size_t *consumed, GridInfo *grid) {
     GhosttyTerminalWriteStop stop = {.size = sizeof(stop)};
     int result = ghostty_terminal_vt_write_until(e->term, bytes, len, GHOSTTY_TERMINAL_BOUNDARY_OSC_END, &stop);
+    TRY(sync_columns(e));
     if (result != GHOSTTY_SUCCESS && result != GHOSTTY_NO_VALUE) return result;
     *consumed = stop.consumed;
     return fuju_vt_grid(e, grid);
@@ -343,7 +350,10 @@ API int fuju_vt_pull_history(Engine *e, int enabled) {
     return SET(RESIZE_PULL_SCROLLBACK, &pull);
 }
 
-API void fuju_vt_reset(Engine *e) { ghostty_terminal_reset(e->term); }
+API int fuju_vt_reset(Engine *e) {
+    ghostty_terminal_reset(e->term);
+    return sync_columns(e);
+}
 
 static bool mode(Engine *e, GhosttyMode key) {
     GhosttyTerminalModeConfig m = {.mode = key};

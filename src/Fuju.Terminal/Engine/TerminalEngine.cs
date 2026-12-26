@@ -211,7 +211,7 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
     internal void Reset()
     {
         using var call = new Call(this);
-        EngineNative.Reset(_handle);
+        Check(EngineNative.Reset(_handle));
         Check(EngineNative.Grid(_handle, out var grid));
         Grid = grid;
         _last = null;

@@ -562,7 +562,7 @@ internal static unsafe partial class EngineNative
     internal static partial int PullHistory(nint engine, int enabled);
 
     [LibraryImport(Module, EntryPoint = "fuju_vt_reset")]
-    internal static partial void Reset(nint engine);
+    internal static partial int Reset(nint engine);
 
     [LibraryImport(Module, EntryPoint = "fuju_vt_mode")]
     internal static partial int Mode(nint engine, ushort number, int ansi);
