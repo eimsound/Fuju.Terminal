@@ -140,7 +140,7 @@ public sealed partial class TerminalNode : ITextInputTarget
                 case NamedKey.End: ScrollToBottom(); return true;
             }
         }
-        if (key == Key.Escape && mods == 0 && (Selection != null || _match != null))
+        if (key == Key.Escape && mods == 0 && (Selection != null || _match != null || _search != null))
         {
             Selection = null;
             Search("");

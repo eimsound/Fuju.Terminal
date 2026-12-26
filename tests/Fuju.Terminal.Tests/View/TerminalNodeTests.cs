@@ -96,6 +96,27 @@ public sealed class TerminalNodeTests
     }
 
     [TestMethod]
+    public async Task OnlyTheLatestSearchRevealsAWrappedMatchAcrossPages()
+    {
+        await using var session = new TerminalSession(FixedGrid(2));
+        await session.FeedAsync("first\r\n0123456789abcdefghi\r\nnext\r\nlast");
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session));
+        var view = ui.Find<TerminalNode>();
+
+        using var stop = new CancellationTokenSource();
+        var canceled = view.SearchAsync("first", cancellationToken: stop.Token);
+        stop.Cancel();
+        Assert.Throws<OperationCanceledException>(() => ui.Await(canceled));
+        Assert.AreEqual(0, view.ScrollOffset);
+
+        var obsolete = view.SearchAsync("first");
+        var current = view.SearchAsync("EFGH", backwards: true);
+        Assert.IsFalse(ui.Await(obsolete));
+        Assert.IsTrue(ui.Await(current));
+        Assert.AreEqual(2, view.ScrollOffset);
+    }
+
+    [TestMethod]
     public async Task MeasuredGridUsesPaddedDevicePixelsAndFollowsResizes()
     {
         await using var session = new TerminalSession();

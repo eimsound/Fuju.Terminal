@@ -195,6 +195,7 @@ public sealed partial class TerminalNode : Node
         _measured = default;
         _accessible = null;
         _selection = null;
+        StopSearch();
         _match = null;
         _query = "";
         _wheelX = _wheelY = 0;
