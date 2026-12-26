@@ -9,7 +9,8 @@ public sealed partial class TerminalNode : ITextInputTarget
 {
     private readonly HashSet<KeyCode> _sentKeys = [];
     private KeyEvent? _pendingKey;
-    private bool _composing;
+    private enum CompositionState { None, Active, Ignored }
+    private CompositionState _ime;
     private string _composition = "";
     private float _imeX, _imeWidth;
     private static readonly WindowExtensionSlot<InputObserver> s_observer = new();
@@ -63,18 +64,18 @@ public sealed partial class TerminalNode : ITextInputTarget
 
     private void ReportFocus(bool focused)
     {
-        if (!focused || _readOnly)
+        if (!focused)
             ClearInput();
         if (_view != null)
-            _ = _view.SetFocusAsync(focused && !_readOnly);
+            Observe(_view.SetFocusAsync(focused));
         ResetBlink();
     }
 
-    private void ClearInput()
+    private void ClearInput(bool ignoreComposition = false)
     {
         _sentKeys.Clear();
         _pendingKey = null;
-        _composing = false;
+        _ime = ignoreComposition && _ime != CompositionState.None ? CompositionState.Ignored : CompositionState.None;
         _composition = "";
         _imeX = _imeWidth = 0;
     }
@@ -82,7 +83,8 @@ public sealed partial class TerminalNode : ITextInputTarget
     private void KeyDown(KeyEventArgs args)
     {
         _pendingKey = null;
-        if (_reserve?.Invoke(args.Event) == true || _composing || args.Key.Named is NamedKey.Dead or NamedKey.Process)
+        if (_reserve?.Invoke(args.Event) == true || _ime != CompositionState.None ||
+            args.Key.Named is NamedKey.Dead or NamedKey.Process)
             return;
         var mods = args.Modifiers & (KeyModifiers)15;
         if (Shortcut(args.Key, mods))
@@ -114,13 +116,13 @@ public sealed partial class TerminalNode : ITextInputTarget
         if ((mods == command && key.EqualsIgnoringCase('c')) ||
             (mods == KeyModifiers.Control && key.Named == NamedKey.Insert))
         {
-            _ = CopyAsync();
+            Observe(CopyAsync());
             return true;
         }
         if ((mods == command && key.EqualsIgnoringCase('v')) ||
             (mods == KeyModifiers.Shift && key.Named == NamedKey.Insert))
         {
-            _ = PasteAsync();
+            Observe(PasteAsync());
             return true;
         }
         if (mods == command && key.EqualsIgnoringCase('a'))
@@ -138,7 +140,7 @@ public sealed partial class TerminalNode : ITextInputTarget
                 case NamedKey.End: ScrollToBottom(); return true;
             }
         }
-        if (key == Key.Escape && mods == 0 && (Selection != null || _match != null))
+        if (key == Key.Escape && mods == 0 && (Selection != null || _match != null || _search != null))
         {
             Selection = null;
             Search("");
@@ -166,8 +168,8 @@ public sealed partial class TerminalNode : ITextInputTarget
     {
         BeginInput();
         _sentKeys.Add(key.Code);
-        _ = Session.KeyAsync(key.Code, key.Modifiers, text,
-            key.IsRepeat ? EngineKeyAction.Repeat : EngineKeyAction.Press, Unshifted(key), consumed, false);
+        Observe(Session.KeyAsync(key.Code, key.Modifiers, text,
+            key.IsRepeat ? EngineKeyAction.Repeat : EngineKeyAction.Press, Unshifted(key), consumed, false));
     }
 
     private static uint Unshifted(KeyEvent key) => key.Key.IsCharacter ?
@@ -179,7 +181,7 @@ public sealed partial class TerminalNode : ITextInputTarget
             _pendingKey = null;
         if (!_sentKeys.Remove(args.Code) || !CanWrite)
             return;
-        _ = Session.KeyAsync(args.Code, args.Modifiers, "", EngineKeyAction.Release, Unshifted(args.Event), default, false);
+        Observe(Session.KeyAsync(args.Code, args.Modifiers, "", EngineKeyAction.Release, Unshifted(args.Event), default, false));
         args.Handled = true;
     }
 
@@ -192,28 +194,27 @@ public sealed partial class TerminalNode : ITextInputTarget
     {
         var key = _pendingKey;
         _pendingKey = null;
-        if (!CanWrite || text.IsEmpty)
+        if (!CanWrite || text.IsEmpty || _ime == CompositionState.Ignored)
             return;
-        if (!_composing && key is { } pressed)
+        if (_ime == CompositionState.None && key is { } pressed)
             SendKey(pressed, text.ToString(), pressed.Modifiers & (KeyModifiers.Shift | KeyModifiers.Control | KeyModifiers.Alt));
         else
         {
             BeginInput();
-            _ = Session.SendTextAsync(text.ToString());
+            Observe(Session.SendTextAsync(text.ToString()));
         }
     }
 
     void ITextInputTarget.OnCompositionStart()
     {
         _pendingKey = null;
-        _composing = CanWrite;
+        _ime = CanWrite ? CompositionState.Active : CompositionState.Ignored;
     }
 
     void ITextInputTarget.OnCompositionUpdate(ReadOnlySpan<char> text, int selectionStart, int selectionLength)
     {
-        if (!CanWrite || WindowHost == null)
+        if (_ime != CompositionState.Active || !CanWrite || WindowHost == null)
             return;
-        _composing = true;
         // Keep the input method's UTF-16 offsets without shaping image placeholders.
         _composition = text.ToString().Replace("\U0010EEEE", "  ", StringComparison.Ordinal);
         text = _composition;
@@ -234,7 +235,7 @@ public sealed partial class TerminalNode : ITextInputTarget
 
     void ITextInputTarget.OnCompositionEnd()
     {
-        _composing = false;
+        _ime = CompositionState.None;
         _composition = "";
         _imeX = _imeWidth = 0;
         _overlay.InvalidatePaint();
@@ -242,10 +243,12 @@ public sealed partial class TerminalNode : ITextInputTarget
 
     bool ITextInputTarget.OnTextCommand(TextCommand command, bool extendSelection)
     {
+        if (_view == null)
+            return false;
         switch (command)
         {
-            case TextCommand.Copy: _ = CopyAsync(); return true;
-            case TextCommand.Paste: _ = PasteAsync(); return true;
+            case TextCommand.Copy: Observe(CopyAsync()); return true;
+            case TextCommand.Paste: Observe(PasteAsync()); return true;
             case TextCommand.SelectAll: SelectAll(); return true;
             default: return false;
         }

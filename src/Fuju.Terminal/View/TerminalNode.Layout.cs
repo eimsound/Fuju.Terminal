@@ -10,7 +10,7 @@ public sealed partial class TerminalNode
     private readonly GlyphBuffer _buffer = new();
     private readonly FontId[] _faces = new FontId[4];
     private InheritedFont _font;
-    private TerminalSession.Size _measured;
+    private (int Columns, int Rows, int CellWidth, int CellHeight)? _measured;
     private float _width = 8, _height = 16, _baseline, _scale = 1;
     private Point _origin;
     private Size _viewport;
@@ -51,11 +51,12 @@ public sealed partial class TerminalNode
 
         int columns = Math.Clamp((int)MathF.Floor(_viewport.Width / _width + 0.001f), 1, 32767);
         int rows = Math.Clamp((int)MathF.Floor(_viewport.Height / _height + 0.001f), 1, Math.Min(32767, 1_000_000 / columns));
-        var measured = new TerminalSession.Size(columns, rows, (int)MathF.Round(_width * _scale), (int)MathF.Round(_height * _scale));
-        if (_view != null && _viewport.Width > 0 && _viewport.Height > 0 && !_measured.Same(measured))
+        int cellWidth = (int)MathF.Round(_width * _scale), cellHeight = (int)MathF.Round(_height * _scale);
+        var measured = (columns, rows, cellWidth, cellHeight);
+        if (_view != null && _viewport.Width > 0 && _viewport.Height > 0 && _measured != measured)
         {
             _measured = measured;
-            _ = _view.SetSizeAsync(columns, rows, measured.CellWidth, measured.CellHeight);
+            Observe(_view.SetSizeAsync(columns, rows, cellWidth, cellHeight));
         }
 
         bool reflow = _font.Font != previousFont.Font || _font.Size != previousFont.Size ||

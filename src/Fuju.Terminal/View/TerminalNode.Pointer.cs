@@ -17,15 +17,15 @@ public sealed partial class TerminalNode
         Frame.Top + Math.Clamp((int)((local.Y - _origin.Y) / _height), 0, Frame.Rows.Length - 1));
 
     private bool ReportsMouse(KeyModifiers mods) =>
-        CanWrite && Frame.MouseTracking && ScrollOffset == 0 && (mods & KeyModifiers.Shift) == 0;
+        _view is { Frame.MouseTracking: true } && ScrollOffset == 0 && (mods & KeyModifiers.Shift) == 0;
 
     private void Mouse(EngineMouseAction action, EngineButton button, Point local, KeyModifiers mods)
     {
         if (!CanWrite)
             return;
-        _ = Session.MouseAsync(action, button,
+        Observe(Session.MouseAsync(action, button,
             Math.Max(0, (local.X - _origin.X) * _cellWidth / _width), Math.Max(0, (local.Y - _origin.Y) * _cellHeight / _height),
-            mods, action == EngineMouseAction.Motion && button != EngineButton.None);
+            mods, action == EngineMouseAction.Motion && button != EngineButton.None));
     }
 
     private void Press(PointerEventArgs args)
@@ -43,7 +43,7 @@ public sealed partial class TerminalNode
             _link(target);
             return;
         }
-        if (ReportsMouse(args.Modifiers))
+        if (ReportsMouse(args.Modifiers) && CanWrite)
         {
             _button = args.Button switch
             {
@@ -120,7 +120,7 @@ public sealed partial class TerminalNode
         if (!_anchor.Equals(end) && _anchor.Column < Frame.Columns && _anchor.Row < Frame.History + Frame.Rows.Length)
             Selection = new(_anchor, end, _rectangle);
         if (released && _copyOnSelect && Selection != null)
-            _ = CopyAsync();
+            Observe(CopyAsync());
     }
 
     private void Scroll(ScrollEventArgs args)
@@ -133,7 +133,7 @@ public sealed partial class TerminalNode
         int horizontal = Math.Clamp((int)_wheelX, -32, 32);
         _wheelY %= 1;
         _wheelX %= 1;
-        if (ReportsMouse(args.Modifiers))
+        if (ReportsMouse(args.Modifiers) && CanWrite)
         {
             var local = PointFromWindow(args.Position);
             for (int i = 0; i < Math.Abs(vertical); i++)
@@ -144,7 +144,7 @@ public sealed partial class TerminalNode
         else if (Frame.Alternate && CanWrite && _view!.Mode(1007))
         {
             for (int i = 0; i < Math.Abs(vertical); i++)
-                _ = Session.SendKeyAsync(vertical < 0 ? KeyCode.ArrowUp : KeyCode.ArrowDown);
+                Observe(Session.SendKeyAsync(vertical < 0 ? KeyCode.ArrowUp : KeyCode.ArrowDown));
         }
         else if (vertical != 0)
             ScrollBy(-vertical);
