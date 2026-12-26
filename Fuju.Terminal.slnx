@@ -1,4 +1,7 @@
 <Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/TerminalSample/TerminalSample.csproj" />
+  </Folder>
   <Folder Name="/src/">
     <Project Path="src/Fuju.Terminal/Fuju.Terminal.csproj" />
   </Folder>
