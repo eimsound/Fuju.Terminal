@@ -109,7 +109,16 @@ public sealed partial class TerminalSession
                 var line = frame.Rows[i];
                 AppendLine(vt, line, ref pen);
                 if (!line.Wrap && row + 1 < total)
+                {
+                    // Scrolling creates a blank row in the current background.
+                    // Its trimmed tail must inherit the terminal default.
+                    if (pen.Background != 0 || pen.BackgroundIndex >= 0)
+                    {
+                        vt.Append("\e[0m");
+                        pen = default;
+                    }
                     vt.Append("\r\n");
+                }
                 if (vt.Length > 32_000_000)
                     throw new InvalidOperationException("The VT replay exceeds the snapshot limit.");
             }

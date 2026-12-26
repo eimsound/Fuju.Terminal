@@ -15,7 +15,7 @@ public sealed class TerminalSessionTests
     {
         var options = new TerminalSessionOptions { Columns = 8, Rows = 3 };
         await using var session = new TerminalSession(options);
-        byte[] log = "\e[1;38;2;1;2;3m界A\u0301\e[38;5;14;48;5;52;4;58;5;23mZ\e[0m\r\nwrapped line\r\nthree\r\nfour"u8.ToArray();
+        byte[] log = "\e[1;38;2;1;2;3m界A\u0301\e[38;5;14;48;5;52;4;58;5;23mZ\e[0m\r\nwrapped line\r\n\e[41mthree\e[0m\r\nfour"u8.ToArray();
         foreach (byte item in log)
             await session.FeedAsync(new byte[] { item });
         var snapshot = await session.SnapshotAsync(true);
@@ -36,6 +36,9 @@ public sealed class TerminalSessionTests
         Assert.AreEqual(0xff010203u, view.Frame.Rows[0].Cells[0].Foreground);
         var indexed = view.Frame.Rows[0].Cells[3];
         Assert.AreEqual((14, 52, 23), (indexed.ForegroundIndex, indexed.BackgroundIndex, indexed.UnderlineIndex));
+        Assert.IsTrue(view.Capture(0));
+        Assert.AreEqual(1, view.Frame.Rows[^2].Cells[0].BackgroundIndex);
+        Assert.AreEqual(0u, view.Frame.Rows[^1].Cells[^1].Background);
     }
 
     [TestMethod]
