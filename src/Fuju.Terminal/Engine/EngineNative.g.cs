@@ -17,6 +17,12 @@ internal enum PtyTransfer
     Error = 2,
 }
 
+internal enum PtyStatus
+{
+    Complete = 0,
+    Error = 1,
+}
+
 [StructLayout(LayoutKind.Sequential)]
 internal struct PtySize
 {
@@ -514,13 +520,13 @@ internal static unsafe partial class EngineNative
     internal static partial PtyTransfer PtyTransfer(int fd, byte* data, int count, int writing, out int result);
 
     [LibraryImport(Module, EntryPoint = "fuju_pty_poll")]
-    internal static partial int PtyPoll(int fd, int wake, int interests);
+    internal static partial PtyStatus PtyPoll(int fd, int wake, int interests, out int result);
 
     [LibraryImport(Module, EntryPoint = "fuju_pty_wake")]
     internal static partial void PtyWake(int fd);
 
     [LibraryImport(Module, EntryPoint = "fuju_pty_wait")]
-    internal static partial int PtyWait(int pid);
+    internal static partial PtyStatus PtyWait(int pid, out int result);
 
     [LibraryImport(Module, EntryPoint = "fuju_pty_reap")]
     internal static partial void PtyReap(int pid);

@@ -17,6 +17,12 @@ typedef enum {
     PTY_TRANSFER_ERROR
 } PtyTransfer;
 
+// The result of a call that either completes or fails with errno in its out parameter.
+typedef enum {
+    PTY_STATUS_COMPLETE,
+    PTY_STATUS_ERROR
+} PtyStatus;
+
 #ifdef __EMSCRIPTEN__
 #define UNAVAILABLE { __builtin_trap(); }
 #define UNSUPPORTED { return 0; }
@@ -31,9 +37,9 @@ int fuju_pty_start(const char *path, char *const argv[], char *const env[], cons
                    const PtySize *size, int *master, int *wake_read, int *wake_write, int *child) UNAVAILABLE
 int fuju_pty_resize(int fd, const PtySize *size) UNAVAILABLE
 PtyTransfer fuju_pty_transfer(int fd, uint8_t *data, int count, int writing, int *result) UNAVAILABLE
-int fuju_pty_poll(int fd, int wake, int interests) UNAVAILABLE
+PtyStatus fuju_pty_poll(int fd, int wake, int interests, int *result) UNAVAILABLE
 void fuju_pty_wake(int fd) UNAVAILABLE
-int fuju_pty_wait(int pid) UNAVAILABLE
+PtyStatus fuju_pty_wait(int pid, int *result) UNAVAILABLE
 void fuju_pty_reap(int pid) UNAVAILABLE
 void fuju_pty_stop(int pid, int force) UNAVAILABLE
 void fuju_pty_close(int fd, int wake_read, int wake_write) UNAVAILABLE

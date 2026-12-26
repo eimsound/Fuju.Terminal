@@ -397,24 +397,32 @@ API PtyTransfer fuju_pty_transfer(int fd, uint8_t *data, int count, int writing,
     return errno == EAGAIN || errno == EWOULDBLOCK ? PTY_TRANSFER_RETRY : PTY_TRANSFER_ERROR;
 }
 
-API int fuju_pty_poll(int fd, int wake, int interests)
+// Report the ready directions in result, or errno on failure.
+API PtyStatus fuju_pty_poll(int fd, int wake, int interests, int *result)
 {
     struct pollfd fds[2] = {
         { interests ? fd : -1, (interests & PTY_READY_READ ? POLLIN : 0) | (interests & PTY_READY_WRITE ? POLLOUT : 0), 0 },
         { wake, POLLIN, 0 }
     };
-    while (poll(fds, 2, -1) < 0)
-        if (errno != EINTR)
-            return -errno;
-    if ((fds[0].revents | fds[1].revents) & POLLNVAL)
-        return -EBADF;
+    while (poll(fds, 2, -1) < 0) {
+        if (errno != EINTR) {
+            *result = errno;
+            return PTY_STATUS_ERROR;
+        }
+    }
+    if ((fds[0].revents | fds[1].revents) & POLLNVAL) {
+        *result = EBADF;
+        return PTY_STATUS_ERROR;
+    }
     if (fds[1].revents) {
         char bytes[128];
         while (read(wake, bytes, sizeof(bytes)) > 0) {}
     }
     if (fds[0].revents & (POLLERR | POLLHUP))
-        return interests;
-    return (fds[0].revents & POLLIN ? PTY_READY_READ : 0) | (fds[0].revents & POLLOUT ? PTY_READY_WRITE : 0);
+        *result = interests;
+    else
+        *result = (fds[0].revents & POLLIN ? PTY_READY_READ : 0) | (fds[0].revents & POLLOUT ? PTY_READY_WRITE : 0);
+    return PTY_STATUS_COMPLETE;
 }
 
 API void fuju_pty_wake(int fd)
@@ -423,13 +431,18 @@ API void fuju_pty_wake(int fd)
 }
 
 // Keep the pid reserved until the parent reaps it under its lifetime lock.
-API int fuju_pty_wait(int pid)
+// Report the exit code or 128 plus the signal in result, or errno on failure.
+API PtyStatus fuju_pty_wait(int pid, int *result)
 {
     siginfo_t info;
-    while (waitid(P_PID, pid, &info, WEXITED | WNOWAIT) < 0)
-        if (errno != EINTR)
-            return -errno;
-    return info.si_code == CLD_EXITED ? info.si_status : 128 + info.si_status;
+    while (waitid(P_PID, pid, &info, WEXITED | WNOWAIT) < 0) {
+        if (errno != EINTR) {
+            *result = errno;
+            return PTY_STATUS_ERROR;
+        }
+    }
+    *result = info.si_code == CLD_EXITED ? info.si_status : 128 + info.si_status;
+    return PTY_STATUS_COMPLETE;
 }
 
 API void fuju_pty_reap(int pid)

@@ -118,6 +118,7 @@ namespace Fuju.Terminal;
 """)
 enum("PtyReady", "PtyReady", "PTY_READY_")
 enum("PtyTransfer", "PtyTransfer", "PTY_TRANSFER_")
+enum("PtyStatus", "PtyStatus", "PTY_STATUS_")
 record("PtySize", "PtySize")
 enum("EngineEvent", "EngineEvent", "EVENT_")
 enum("GhosttyTerminalProgressState", "EngineProgress", "GHOSTTY_TERMINAL_PROGRESS_STATE_")

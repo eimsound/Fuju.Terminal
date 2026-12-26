@@ -91,11 +91,11 @@ internal sealed class UnixPty : PtyBackend
 
     private void WaitForExit()
     {
-        int result = EngineNative.PtyWait(ProcessId);
+        var status = EngineNative.PtyWait(ProcessId, out int result);
         lock (_sync)
         {
-            if (result < 0)
-                Exit.SetException(new Win32Exception(-result));
+            if (status == PtyStatus.Error)
+                Exit.SetException(new Win32Exception(result));
             else
             {
                 EngineNative.PtyReap(ProcessId);
@@ -108,6 +108,7 @@ internal sealed class UnixPty : PtyBackend
     // pipe carries interest changes, never caller data or pinned buffers.
     private void Poll()
     {
+        var status = PtyStatus.Complete;
         int ready = 0;
         while (true)
         {
@@ -116,9 +117,9 @@ internal sealed class UnixPty : PtyBackend
             {
                 if (_stopping)
                     return;
-                if (ready < 0)
+                if (status == PtyStatus.Error)
                 {
-                    _pollError = new Win32Exception(-ready);
+                    _pollError = new Win32Exception(ready);
                     _reader?.TrySetException(_pollError);
                     _writer?.TrySetException(_pollError);
                     return;
@@ -135,7 +136,7 @@ internal sealed class UnixPty : PtyBackend
                 }
                 interests = (_reader != null ? (int)PtyReady.Read : 0) | (_writer != null ? (int)PtyReady.Write : 0);
             }
-            ready = EngineNative.PtyPoll(_master, _wakeRead, interests);
+            status = EngineNative.PtyPoll(_master, _wakeRead, interests, out ready);
         }
     }
 
