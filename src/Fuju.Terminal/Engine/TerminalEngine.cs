@@ -39,7 +39,7 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(imageBytes);
         _callback = callback;
         _context = GCHandle.Alloc(this, GCHandleType.Weak);
-        Check(EngineNative.New(out _handle, &Dispatch, GCHandle.ToIntPtr(_context),
+        Check(EngineNative.New(out _handle, EngineNative.Callback(&Dispatch), GCHandle.ToIntPtr(_context),
             (ushort)columns, (ushort)rows, (uint)cellWidth, (uint)cellHeight, (nuint)historyLines,
             (nuint)historyBytes, (ulong)imageBytes));
         Columns = columns;

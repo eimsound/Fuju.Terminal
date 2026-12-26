@@ -148,7 +148,10 @@ record("Frame", "Frame", "    ")
 callback = named["Callback"]["type"]["qualType"]
 result, args = callback.split(" (*)(")
 signature = [managed(t) for t in args[:-1].split(", ")] + [managed(result)]
-types["Callback"] = "delegate* unmanaged<" + ", ".join(signature) + ">"
+# The WebAssembly interpreter needs a native integer in the import signature.
+types["Callback"] = "nint"
+print("    internal static nint Callback(")
+print("        delegate* unmanaged<" + ", ".join(signature) + "> callback) => (nint)callback;\n")
 
 for function in nodes:
     entry = function.get("name", "")
