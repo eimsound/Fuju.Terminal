@@ -15,10 +15,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <libproc.h>
+#include <sys/proc_info.h>
 #include <sys/sysctl.h>
 #else
 #include <dirent.h>
-
 #endif
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -115,7 +116,54 @@ static int descriptor_limit(void)
     return -1;
 }
 
-static int close_extra_fds(int limit)
+#ifdef __APPLE__
+// Query the child's open descriptors directly so startup stays O(open fds)
+// even when kern.maxfilesperproc is large, and mark them CLOEXEC instead of
+// closing guarded descriptors.
+static int close_darwin_fds(struct proc_fdinfo *buf, int buf_bytes)
+{
+    struct proc_fdinfo stack[256];
+    if (!buf || buf_bytes < (int)sizeof(stack)) {
+        buf = stack;
+        buf_bytes = (int)sizeof(stack);
+    }
+    pid_t pid = getpid();
+    int capacity = buf_bytes / (int)sizeof(buf[0]);
+    for (;;) {
+        int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buf, buf_bytes);
+        if (bytes <= 0)
+            return -1;
+        int count = bytes / (int)sizeof(buf[0]);
+        int total = count < capacity ? bytes : proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+        int complete = total > 0 && total <= bytes;
+        int closed = 0;
+        for (int i = 0; i < count; i++) {
+            int fd = buf[i].proc_fd;
+            if (fd < 4)
+                continue;
+            int flags = fcntl(fd, F_GETFD);
+            if (flags < 0 || (flags & FD_CLOEXEC))
+                continue;
+            if (complete) {
+                if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0)
+                    return -1;
+            } else if (close(fd) == 0) {
+                closed++;
+            }
+        }
+        if (complete)
+            return 0;
+        if (!closed)
+            return -1;
+    }
+}
+#endif
+
+static int close_extra_fds(int limit
+#ifdef __APPLE__
+    , struct proc_fdinfo *fd_buf, int fd_buf_bytes
+#endif
+)
 {
 #if defined(__linux__) && defined(SYS_close_range)
     if (syscall(SYS_close_range, 4U, UINT_MAX, 0U) == 0)
@@ -125,13 +173,24 @@ static int close_extra_fds(int limit)
     if (close_proc_fds() == 0)
         return 0;
 #endif
+#ifdef __APPLE__
+    if (close_darwin_fds(fd_buf, fd_buf_bytes) == 0)
+        return 0;
+#endif
     // Never silently truncate the scan and pass high descriptors to exec.
     if (limit < 4 || limit > 1024 * 1024) {
         errno = ENOTSUP;
         return -1;
     }
-    for (int i = 4; i < limit; i++)
+    for (int i = 4; i < limit; i++) {
+#ifdef __APPLE__
+        int flags = fcntl(i, F_GETFD);
+        if (flags >= 0 && !(flags & FD_CLOEXEC))
+            fcntl(i, F_SETFD, flags | FD_CLOEXEC);
+#else
         close(i);
+#endif
+    }
     return 0;
 }
 
@@ -204,14 +263,34 @@ API int fuju_pty_start(const char *path, char *const argv[], char *const env[],
         goto close_pair;
     }
     int limit = descriptor_limit();
+#ifdef __APPLE__
+    struct proc_fdinfo *fd_buf = NULL;
+    int fd_buf_bytes = 0;
+    {
+        int needed = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
+        int cap = needed > 0 ? needed / (int)sizeof(*fd_buf) : 0;
+        if (cap < 256)
+            cap = 256;
+        else if (cap < INT_MAX / 2 / (int)sizeof(*fd_buf))
+            cap *= 2;
+        else
+            cap = INT_MAX / (int)sizeof(*fd_buf);
+        fd_buf_bytes = cap * (int)sizeof(*fd_buf);
+        fd_buf = malloc((size_t)fd_buf_bytes);
+    }
+#endif
 
     struct sigaction action = { .sa_handler = SIG_DFL };
     sigemptyset(&action.sa_mask);
     sigset_t blocked, previous;
     sigfillset(&blocked);
     error = pthread_sigmask(SIG_SETMASK, &blocked, &previous);
-    if (error)
+    if (error) {
+#ifdef __APPLE__
+        free(fd_buf);
+#endif
         goto close_pair;
+    }
 
     // forkpty hides failures in login_tty. Report each child setup failure
     // through the same CLOEXEC pipe as execve, before unblocking signals.
@@ -237,8 +316,13 @@ API int fuju_pty_start(const char *path, char *const argv[], char *const env[],
                 goto failed;
             status[1] = 3;
         }
+#ifdef __APPLE__
+        if (close_extra_fds(limit, fd_buf, fd_buf_bytes) < 0)
+            goto failed;
+#else
         if (close_extra_fds(limit) < 0)
             goto failed;
+#endif
 
         if (!cwd || chdir(cwd) == 0)
             execve(path, argv, env);
@@ -249,6 +333,9 @@ failed:
     }
     error = errno;
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
+#ifdef __APPLE__
+    free(fd_buf);
+#endif
     if (pid < 0)
         goto close_pair;
     close(slave);
