@@ -433,6 +433,9 @@ internal static unsafe partial class EngineNative
         internal int Password;
     }
 
+    internal static nint Callback(
+        delegate* unmanaged<nint, EngineEvent, int, int, byte*, nuint, byte*, nuint, nint, int> callback) => (nint)callback;
+
     [LibraryImport(Module, EntryPoint = "fuju_vt_clipboard_reply")]
     internal static partial void Reply(nint request, byte* data, nuint length);
 
@@ -443,9 +446,8 @@ internal static unsafe partial class EngineNative
     internal static partial int Resize(nint engine, ushort cols, ushort rows, uint width, uint height);
 
     [LibraryImport(Module, EntryPoint = "fuju_vt_new")]
-    internal static partial int New(out nint engine,
-        delegate* unmanaged<nint, EngineEvent, int, int, byte*, nuint, byte*, nuint, nint, int> callback, nint context,
-        ushort cols, ushort rows, uint width, uint height, nuint lines, nuint bytes, ulong images);
+    internal static partial int New(out nint engine, nint callback, nint context, ushort cols, ushort rows, uint width,
+        uint height, nuint lines, nuint bytes, ulong images);
 
     [LibraryImport(Module, EntryPoint = "fuju_vt_write")]
     internal static partial void Write(nint engine, byte* data, nuint length);
