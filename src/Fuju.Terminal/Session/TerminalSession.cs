@@ -370,6 +370,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
             if (!_transport.ReportsProcessExit || await Task.WhenAny(exit, reader).ConfigureAwait(false) == reader)
                 await reader.ConfigureAwait(false);
             int code = await WaitOrCancelAsync(exit, _stop.Token).ConfigureAwait(false);
+            bool idle;
             lock (_gate)
             {
                 _exitCode = code;
@@ -377,10 +378,12 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
                 _dirty = true;
                 Publish();
                 Invalidate();
+                idle = !_feedingOutput;
             }
-            // A disowned descendant can keep the slave open indefinitely.
-            // Drain queued output, then stop after an idle interval.
-            if (!reader.IsCompleted)
+            // A disowned descendant can keep the slave open indefinitely. Drain queued
+            // output, then stop after an idle interval. The interval only counts time
+            // spent waiting for output: a reader that is feeding starts it afterwards.
+            if (idle && !reader.IsCompleted)
                 drain.CancelAfter(DrainIdle);
             await reader.ConfigureAwait(false);
         }
@@ -407,6 +410,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
 
     // Ours: allow queued PTY output to arrive without waiting forever for disowned descendants.
     private static readonly TimeSpan DrainIdle = TimeSpan.FromMilliseconds(150);
+    private bool _feedingOutput;
 
     private async Task DrainAsync(CancellationTokenSource drain)
     {
@@ -422,8 +426,17 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
             catch (OperationCanceledException) when (drain.IsCancellationRequested) { return; }
             if (count == 0)
                 return;
+            lock (_gate)
+                _feedingOutput = true;
+            drain.CancelAfter(Timeout.InfiniteTimeSpan);
             await FeedAsync(buffer.AsMemory(0, count), _stop.Token).ConfigureAwait(false);
-            if (!_running)
+            bool idle;
+            lock (_gate)
+            {
+                _feedingOutput = false;
+                idle = !_running;
+            }
+            if (idle)
                 drain.CancelAfter(DrainIdle);
         }
     }

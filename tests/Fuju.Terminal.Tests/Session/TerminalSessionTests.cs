@@ -401,6 +401,54 @@ public sealed class TerminalSessionTests
     }
 
     [TestMethod]
+    public async Task OutputAfterExitIsKeptWhileAnEarlierFeedIsSlow()
+    {
+        var transport = new SlowFeedAfterExit();
+        await using var session = new TerminalSession(transport);
+        var view = session.Attach(() => { });
+        // The resize holds the executor, so the first feed after exit outlasts the idle interval.
+        _ = view.SetSizeAsync(100, 30, 8, 16);
+        await session.Completion.WaitAsync(Timeout);
+        StringAssert.Contains(await session.ReadAsync(), "first second");
+    }
+
+    private sealed class SlowFeedAfterExit : ITerminalTransport
+    {
+        private readonly TaskCompletionSource _resizing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<int> _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _reads;
+
+        public bool ReportsProcessExit => true;
+        public Task<int> ExitCode => _exit.Task;
+
+        public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            switch (++_reads)
+            {
+                case 1:
+                    await _resizing.Task.WaitAsync(cancellationToken);
+                    _exit.TrySetResult(0);
+                    return Encoding.UTF8.GetBytes("first ", buffer.Span);
+                case 2:
+                    await Task.Delay(20, cancellationToken);
+                    return Encoding.UTF8.GetBytes("second", buffer.Span);
+                default:
+                    return 0;
+            }
+        }
+
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken) => default;
+
+        public async ValueTask ResizeAsync(int cols, int rows, int cellWidth, int cellHeight, CancellationToken cancellationToken)
+        {
+            _resizing.TrySetResult();
+            await Task.Delay(400, cancellationToken);
+        }
+
+        public ValueTask DisposeAsync() => default;
+    }
+
+    [TestMethod]
     public void DisposalReachesObserversOfARunningSession()
     {
         var session = new TerminalSession(new Connection());
