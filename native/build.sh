@@ -123,7 +123,15 @@ objects=$(mktemp -d "$build/objects.XXXXXX")
         "$nm" --defined-only --extern-only wuffs-*.o* >definitions
         awk '$3 ~ /wuffs/ {print $3, "fuju_terminal_" $3}' definitions >names
         test -s names
-        for object in wuffs-*.o* ghostty-*.o*; do
+        runtime=
+        # MSVC rejects a weak compiler-rt helper whose default differs from another
+        # library's, such as Rust's compiler_builtins in Fuju's native library.
+        # Keep Zig's runtime private to the Zig objects.
+        if [ "$target" = x86_64-pc-windows-msvc ]; then
+            runtime=compiler_rt.obj
+            "$nm" --defined-only --extern-only "$runtime" | awk '{print $3, "fuju_terminal_" $3}' >>names
+        fi
+        for object in wuffs-*.o* ghostty-*.o* $runtime; do
             "$copy" --redefine-syms=names "$object"
         done
     fi
