@@ -73,6 +73,7 @@ public sealed partial class TerminalSession
         }
         if (_active != null)
             RefreshCommand();
+        CheckHold();
         Invalidate();
     }
 

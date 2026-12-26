@@ -1,3 +1,4 @@
+using System.Text;
 using System.Threading.Channels;
 
 namespace Fuju.Terminal;
@@ -19,6 +20,9 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     {
         SingleReader = true, SingleWriter = true
     });
+    // Reserve output capacity for replies. Even during a large paste the
+    // read pump must be able to drain an echoing peer.
+    private readonly SemaphoreSlim _inputs = new(8, 8);
     private readonly Task _executor, _writer, _reader;
     private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile int _disposed;
@@ -41,9 +45,23 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         }
     }
 
-    private sealed record Job(Func<Output?> Run, CancellationToken Token, bool Paged)
+    private sealed class Job(Func<Output?>? run, CancellationToken token, Func<Task>? pages)
     {
+        internal readonly Func<Output?>? Run = run;
+        internal readonly Func<Task>? Pages = pages;
+        internal readonly CancellationToken Token = token;
         internal readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _claimed;
+
+        // Once claimed, the executor owns any borrowed feed buffer until
+        // completion. Earlier cancellation can safely release it immediately.
+        internal bool Claim() => Interlocked.Exchange(ref _claimed, 1) == 0;
+
+        internal void Cancel()
+        {
+            if (Claim())
+                Done.TrySetCanceled(Token);
+        }
     }
 
     private sealed record Output(byte[]? Data, Size Size = default, Job? Job = null);
@@ -92,23 +110,50 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     public int Rows { get { lock (_gate) return _size.Rows; } }
 
     /// <summary>Feed UTF-8 or VT data. Keep the input stable until completion.</summary>
-    public async Task FeedAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
-    {
-        do
+    public Task FeedAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) =>
+        QueuePagesAsync(async () =>
         {
-            var chunk = data[..Math.Min(data.Length, 16384)];
-            await QueueAsync(() =>
+            while (!data.IsEmpty)
             {
-                Feed(chunk.Span);
-                return null;
-            }, cancellationToken).ConfigureAwait(false);
-            data = data[chunk.Length..];
-        } while (!data.IsEmpty);
-    }
+                int length = Math.Min(data.Length, 16384);
+                await FeedPageAsync(data[..length], cancellationToken).ConfigureAwait(false);
+                data = data[length..];
+            }
+        }, cancellationToken);
 
     /// <summary>Feed a string containing text or VT escape sequences.</summary>
-    public Task FeedAsync(string text, CancellationToken cancellationToken = default) =>
-        FeedAsync(System.Text.Encoding.UTF8.GetBytes(text), cancellationToken);
+    public Task FeedAsync(string text, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        return QueuePagesAsync(async () =>
+        {
+            for (int start = 0; start < text.Length;)
+            {
+                int length = Math.Min(4096, text.Length - start);
+                if (start + length < text.Length && char.IsHighSurrogate(text[start + length - 1]))
+                    length--;
+                await FeedPageAsync(Encoding.UTF8.GetBytes(text, start, length), cancellationToken)
+                    .ConfigureAwait(false);
+                start += length;
+            }
+        }, cancellationToken);
+    }
+
+    private async Task FeedPageAsync(ReadOnlyMemory<byte> bytes, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        _stop.Token.ThrowIfCancellationRequested();
+        _replies.Clear();
+        lock (_gate)
+        {
+            Feed(bytes.Span);
+            Publish();
+        }
+        if (_replies.WrittenCount != 0)
+            await _output.Writer.WriteAsync(new(_replies.WrittenSpan.ToArray()), _stop.Token).ConfigureAwait(false);
+        if (OperatingSystem.IsBrowser())
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+    }
 
     /// <summary>Set the grid and cell dimensions explicitly.</summary>
     public Task ResizeAsync(int columns, int rows, int cellWidth = 8, int cellHeight = 16,
@@ -120,24 +165,41 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         if (size.Same(_size))
             return null;
         size.Validate();
-        _engine.Resize(size.Columns, size.Rows, size.CellWidth, size.CellHeight);
-        _size = size;
+        Reflow(size);
         Invalidate();
         return _running ? new(null, size) : null;
     }
 
-    private Task SendAsync(Func<byte[]> encode, CancellationToken token) => QueueAsync(() =>
+    private async Task SendAsync(Func<byte[]> encode, CancellationToken token)
     {
-        if (!CanWrite)
-            throw new InvalidOperationException("This terminal has no writable connection.");
-        return new(encode());
-    }, token);
+        await _inputs.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            await QueueAsync(() =>
+            {
+                if (!CanWrite)
+                    throw new InvalidOperationException("This terminal has no writable connection.");
+                return new(encode());
+            }, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _inputs.Release();
+        }
+    }
 
-    private async Task QueueAsync(Func<Output?> run, CancellationToken token, bool paged = false)
+    private Task QueuePagesAsync(Func<Task> pages, CancellationToken token) =>
+        EnqueueAsync(new(null, token, pages));
+
+    private Task QueueAsync(Func<Output?> run, CancellationToken token) =>
+        EnqueueAsync(new(run, token, null));
+
+    private async Task EnqueueAsync(Job job)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        var token = job.Token;
         token.ThrowIfCancellationRequested();
-        var job = new Job(run, token, paged);
+        using var registration = token.UnsafeRegister(static j => ((Job)j!).Cancel(), job);
         try
         {
             await _jobs.Writer.WriteAsync(job, token).ConfigureAwait(false);
@@ -146,7 +208,10 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         {
             throw new ObjectDisposedException(nameof(TerminalSession));
         }
-        await job.Done.Task.ConfigureAwait(false);
+        if (job.Pages == null)
+            await job.Done.Task.WaitAsync(token).ConfigureAwait(false);
+        else
+            await job.Done.Task.ConfigureAwait(false);
     }
 
     private async Task ExecuteAsync()
@@ -155,22 +220,22 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         {
             try
             {
+                if (!job.Claim())
+                    continue;
                 _stop.Token.ThrowIfCancellationRequested();
                 job.Token.ThrowIfCancellationRequested();
-                Output? output;
-                _replies.Clear();
-                if (job.Paged)
-                    output = job.Run();
-                else
+                if (job.Pages != null)
                 {
-                    lock (_gate)
-                    {
-                        output = job.Run();
-                        Publish();
-                    }
+                    await job.Pages().ConfigureAwait(false);
+                    job.Done.TrySetResult();
+                    continue;
                 }
-                if (_replies.WrittenCount != 0)
-                    await _output.Writer.WriteAsync(new(_replies.WrittenSpan.ToArray()), _stop.Token).ConfigureAwait(false);
+                Output? output;
+                lock (_gate)
+                {
+                    output = job.Run!();
+                    Publish();
+                }
                 if (output is { Data.Length: not 0 } or { Data: null })
                     await _output.Writer.WriteAsync(output with { Job = job }, _stop.Token).ConfigureAwait(false);
                 else
@@ -258,9 +323,15 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         {
             try
             {
-                await _stop.CancelAsync().ConfigureAwait(false);
-                if (_transport != null)
-                    await _transport.DisposeAsync().ConfigureAwait(false);
+                try
+                {
+                    await _stop.CancelAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (_transport != null)
+                        await _transport.DisposeAsync().ConfigureAwait(false);
+                }
             }
             finally
             {

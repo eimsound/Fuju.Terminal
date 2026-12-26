@@ -72,11 +72,11 @@ public sealed partial class TerminalSession
         CancellationToken cancellationToken = default)
     {
         TerminalSnapshot? result = null;
-        await QueueAsync(() =>
+        await QueuePagesAsync(() =>
         {
             result = Snapshot(includeHistory, cancellationToken);
-            return null;
-        }, cancellationToken, paged: true).ConfigureAwait(false);
+            return Task.CompletedTask;
+        }, cancellationToken).ConfigureAwait(false);
         return result!;
     }
 

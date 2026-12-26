@@ -4,6 +4,38 @@ public sealed partial class TerminalSession
 {
     private readonly List<Attachment> _views = [];
     private bool _focused;
+    private bool _timerPending, _forceCapture;
+
+    private void CheckHold()
+    {
+        if (!_engine.Held)
+        {
+            _forceCapture = false;
+            return;
+        }
+        if (_forceCapture || _timerPending)
+            return;
+        _timerPending = true;
+        _ = ReleaseFramesAsync();
+    }
+
+    private async Task ReleaseFramesAsync()
+    {
+        try
+        {
+            await Task.Delay(150, _stop.Token).ConfigureAwait(false);
+            lock (_gate)
+            {
+                _timerPending = false;
+                if (_disposed == 0 && _engine.Held)
+                {
+                    _forceCapture = true;
+                    Invalidate();
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
 
     // The callback is a wake-up on a worker. Post to the UI and pull a frame there.
     internal Attachment Attach(Action invalidate)
@@ -59,8 +91,8 @@ public sealed partial class TerminalSession
     {
         private int _pending;
         private volatile bool _detached;
-        private int _offset;
-        private TerminalSelection? _selection;
+        internal Anchor? Top, First, Last;
+        private bool _rectangle;
         internal Size? Measured;
         internal bool Focused;
         internal EngineFrame Frame { get; } = new();
@@ -70,7 +102,7 @@ public sealed partial class TerminalSession
             if (Interlocked.Exchange(ref _pending, 1) == 0)
                 _ = Start(() =>
                 {
-                    if (!_detached)
+                    if (!_detached && owner._disposed == 0)
                         invalidate();
                     return Task.CompletedTask;
                 });
@@ -84,32 +116,81 @@ public sealed partial class TerminalSession
                 _pending = 0;
                 if (_detached || owner._disposed != 0)
                     return false;
-                if (!owner._engine.Capture(Frame, Math.Max(0, offsetFromBottom ?? _offset),
-                    (ulong)Environment.TickCount64))
+                if (owner._engine.Held && !owner._forceCapture)
                     return false;
-                _offset = Frame.History - Frame.Top;
+                int offset = Math.Max(0, offsetFromBottom ?? 0);
+                if (offsetFromBottom == null && Top != null)
+                {
+                    var current = owner.Inspect(0);
+                    if (current.Alternate == Top.Alternate)
+                        offset = owner.Locate(Top, current.History) ? current.History - Top.Point.Row : current.History;
+                }
+                if (!owner._engine.Capture(Frame, Math.Max(0, offset), (ulong)Environment.TickCount64, owner._forceCapture))
+                    return false;
+                if (!Frame.Alternate)
+                    Top = Frame.Top == Frame.History ? null : new(Frame, new(0, Frame.Top));
                 return true;
             }
         }
 
         internal TerminalSelection? Selection
         {
-            get { lock (owner._gate) return _selection; }
-            set { lock (owner._gate) _selection = value; }
+            get
+            {
+                lock (owner._gate)
+                {
+                    if (_detached || owner._disposed != 0 || First == null || Last == null)
+                        return null;
+                    int history = owner.Inspect(0).History;
+                    if (owner.Locate(First, history) && owner.Locate(Last, history))
+                        return new(First.Point, Last.Point, _rectangle);
+                    First = Last = null;
+                    return null;
+                }
+            }
+            set
+            {
+                lock (owner._gate)
+                {
+                    if (value == null || _detached || owner._disposed != 0)
+                    {
+                        First = Last = null;
+                        return;
+                    }
+                    First = Pin(value.Start);
+                    Last = Pin(value.End);
+                    _rectangle = value.Rectangle;
+                }
+            }
+        }
+
+        private Anchor? Pin(TerminalPoint point)
+        {
+            if ((uint)point.Column >= Frame.Columns || point.Row < 0)
+                return null;
+            if ((uint)(point.Row - Frame.Top) < Frame.Rows.Length)
+                return new(Frame, point);
+            var current = owner.Inspect(0);
+            if (point.Row >= current.History + current.Rows.Length || point.Column >= current.Columns)
+                return null;
+            return new(owner.Inspect(Math.Max(0, current.History - point.Row)), point);
         }
 
         internal string SelectedText(bool unwrap = true)
         {
             lock (owner._gate)
-                return !_detached && owner._disposed == 0 && _selection is { } s
-                    ? owner._engine.SelectText(s.Start.Column, s.Start.Row, s.End.Column, s.End.Row, s.Rectangle, unwrap)
-                    : "";
+                return Selection is { } s ? owner.Select(s, unwrap) : "";
         }
 
         internal string? Hyperlink(int column, int row)
         {
             lock (owner._gate)
-                return !_detached && owner._disposed == 0 ? owner._engine.Hyperlink(column, row) : null;
+            {
+                if (_detached || owner._disposed != 0 || Pin(new(column, row)) is not { } anchor)
+                    return null;
+                return owner.Locate(anchor, owner.Inspect(0).History)
+                    ? owner._engine.Hyperlink(column, anchor.Point.Row) : null;
+            }
         }
 
         internal bool CopyPixels(in EnginePlacement placement, Span<byte> destination, out EngineImage image)

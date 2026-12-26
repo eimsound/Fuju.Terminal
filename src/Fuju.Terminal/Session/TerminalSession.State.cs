@@ -40,7 +40,7 @@ public sealed partial class TerminalSession
                         lock (_gate)
                             _posted = false;
                         Changed(ref _revision);
-                        if (_disposed != 0)
+                        if (_disposed != 0 && !_running)
                             root.Dispose();
                     }));
                 }
@@ -149,7 +149,7 @@ public sealed partial class TerminalSession
                 _progress = null;
                 _active = null;
                 _atPrompt = false;
-                _input = null;
+                _input = _outputStart = null;
                 break;
             case EngineEvent.PromptStart when a == 0:
             case EngineEvent.InputStart or EngineEvent.OutputStart or EngineEvent.CommandEnd:

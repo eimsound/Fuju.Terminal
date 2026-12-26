@@ -1,0 +1,227 @@
+using System.Text;
+using Fuju.Platform;
+using Fuju.Testing;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace Fuju.Terminal.Tests;
+
+[TestClass]
+public sealed class TerminalSessionTests
+{
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
+
+    [TestMethod]
+    public async Task SplitUtf8AndSgrReplayPreserveHistoryAndCursor()
+    {
+        var options = new TerminalSessionOptions { Columns = 8, Rows = 3 };
+        await using var session = new TerminalSession(options);
+        byte[] log = "\e[1;38;2;1;2;3m界A\u0301\e[0m\r\nwrapped line\r\nthree\r\nfour"u8.ToArray();
+        foreach (byte item in log)
+            await session.FeedAsync(new byte[] { item });
+        var snapshot = await session.SnapshotAsync(true);
+        Assert.AreEqual(1, snapshot.Version);
+        Assert.IsFalse((await session.ReadAsync()).Contains('界'));
+        Assert.AreEqual("界A\u0301", await session.ReadAsync(new TerminalSelection(new(0, 0), new(2, 0))));
+        int index = (await session.SearchAsync("WRAPPED LINE", ignoreCase: true)).Single();
+        Assert.AreEqual(snapshot.Text.IndexOf("wrapped line", StringComparison.Ordinal), index);
+
+        await using var replay = new TerminalSession(options);
+        await replay.FeedAsync(snapshot.Vt);
+        var restored = await replay.SnapshotAsync(true);
+        Assert.AreEqual(snapshot.Text, restored.Text);
+        Assert.AreEqual(snapshot.Cursor, restored.Cursor);
+        using var view = replay.Attach(() => { });
+        Assert.IsTrue(view.Capture(int.MaxValue));
+        Assert.AreEqual(EngineStyle.Bold, view.Frame.Rows[0].Cells[0].Style);
+        Assert.AreEqual(0xff010203u, view.Frame.Rows[0].Cells[0].Foreground);
+    }
+
+    [TestMethod]
+    public async Task SemanticMarkersSeparateEchoOutputAndTheNextPromptInOneRead()
+    {
+        await using var session = new TerminalSession();
+        var first = session.WaitForPromptAsync();
+        await session.FeedAsync("\e]133;A\a$ \e]133;B\aecho x\r\n\e]133;");
+        var next = session.WaitForPromptAsync(await first.WaitAsync(Timeout));
+        await session.FeedAsync("C\e\\\e[32mx\e[0m");
+        Assert.IsFalse(session.IsAtPrompt);
+        Assert.AreEqual("x", session.ActiveCommand?.Output);
+        await session.FeedAsync("y\r\n\e]133;D;42\a\e]133;A\a$ \e]133;B\a");
+        Assert.AreEqual(2L, await next.WaitAsync(Timeout));
+        Assert.AreEqual(new TerminalCommand(1, "echo x", "xy", 42, false), session.Commands.Single());
+        Assert.IsNull(session.ActiveCommand);
+        Assert.AreEqual(ShellIntegrationConfidence.Observed, session.IntegrationConfidence);
+    }
+
+    [TestMethod]
+    public async Task ReadOnlyStreamDrainsWithoutWritingBackOrOwningTheStream()
+    {
+        using var source = new MemoryStream("end\e[6n\a\e]2;done\a\e]7;file:///tmp\a\e]9;4;1;45\a\e]777;notify;title;message\a"u8.ToArray());
+        await using (var session = TerminalSession.FromStream(source, new() { AllowQueries = true }, true, true))
+        {
+            await session.Completion.WaitAsync(Timeout);
+            Assert.IsFalse(session.CanWrite);
+            Assert.IsFalse(session.IsRunning);
+            Assert.AreEqual(0, session.ExitCode);
+            Assert.AreEqual("done", session.Title);
+            Assert.AreEqual(1L, session.BellCount);
+            Assert.AreEqual(new TerminalProgress(1, 45), session.Progress);
+            Assert.AreEqual(new TerminalNotification("title", "message"), session.Notification);
+            StringAssert.EndsWith(session.WorkingDirectory, "/tmp");
+            Assert.IsTrue(session.HasUnreadOutput);
+            session.MarkRead();
+            Assert.IsFalse(session.HasUnreadOutput);
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => session.SendTextAsync("x"));
+        }
+        Assert.IsTrue(source.CanRead);
+    }
+
+    [TestMethod]
+    public async Task ClipboardReadSnapshotDoesNotAuthorizeWritesOrOtherQueries()
+    {
+        var connection = new Connection();
+        await using var session = new TerminalSession(connection);
+        await session.FeedAsync("\e]52;c;?\a\e[6n\e]7400;custom\a");
+        session.SetClipboardReadSnapshot("Hi");
+        await session.FeedAsync("\e]52;c;SGk=\a\e]52;c;?\a");
+        await session.SendTextAsync("!");
+        Assert.AreEqual("\e]52;c;SGk=\a!", connection.Input.ToString());
+        await using var unknown = session.ReadUnknownSequencesAsync().GetAsyncEnumerator();
+        Assert.IsTrue(await unknown.MoveNextAsync().AsTask().WaitAsync(Timeout));
+        Assert.IsTrue(unknown.Current.IsOsc && unknown.Current.BellTerminated);
+        Assert.IsTrue(unknown.Current.Payload.Span.SequenceEqual("7400;custom"u8));
+        await session.DisposeAsync();
+        await using var writes = session.ReadClipboardWritesAsync().GetAsyncEnumerator();
+        Assert.IsFalse(await writes.MoveNextAsync());
+    }
+
+    [TestMethod]
+    public async Task RepliesAndEncodedInputUseOneOrderedWriter()
+    {
+        var connection = new Connection();
+        await using var session = new TerminalSession(connection, new() { AllowQueries = true, AllowClipboardWrite = true });
+        using var view = session.Attach(() => { });
+        await session.FeedAsync("\e[6n\e[?1h\e[?1004h\e[?2004h\e]52;c;SGk=\a\e]52;c;?\a");
+        await view.SetFocusAsync(true);
+        await session.SendKeyAsync(KeyCode.ArrowUp);
+        await session.PasteAsync("x");
+        Assert.AreEqual("\e[1;1R\e[I\eOA\e[200~x\e[201~", connection.Input.ToString());
+        await using var writes = session.ReadClipboardWritesAsync().GetAsyncEnumerator();
+        Assert.IsTrue(await writes.MoveNextAsync().AsTask().WaitAsync(Timeout));
+        Assert.AreEqual("Hi", writes.Current);
+    }
+
+    [TestMethod]
+    public async Task SlowWritesLeaveRoomForEchoAndShutdownCancelsTheBacklog()
+    {
+        var connection = new Connection { Block = true };
+        await using var session = new TerminalSession(connection);
+        var pending = Enumerable.Range(0, 64).Select(_ => session.SendTextAsync("x")).ToArray();
+        await connection.Started.Task.WaitAsync(Timeout);
+        using var stop = new CancellationTokenSource();
+        var cancelled = session.SendTextAsync("y", stop.Token);
+        stop.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => cancelled.WaitAsync(Timeout));
+        await session.FeedAsync("echo").WaitAsync(Timeout);
+        StringAssert.StartsWith(await session.ReadAsync(), "echo");
+        session.Dispose();
+        await session.DisposeAsync().AsTask().WaitAsync(Timeout);
+        var all = Task.WhenAll(pending);
+        await all.WaitAsync(Timeout).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        Assert.IsTrue(pending.All(task => task.IsCanceled || task.IsFaulted));
+        Assert.AreEqual(1, connection.Disposals);
+    }
+
+    [TestMethod]
+    public async Task ViewAnchorsFollowWrappedTextAndExpireWhenHistoryIsEvicted()
+    {
+        await using var session = new TerminalSession(new TerminalSessionOptions { Columns = 6, Rows = 3, HistoryLines = 4 });
+        using var live = session.Attach(() => { });
+        using var past = session.Attach(() => { });
+        await session.FeedAsync("foo\r\n123456789\r\nbar\r\nhello");
+        Assert.IsTrue(past.Capture(1));
+        past.Selection = new(new(1, 1), new(1, 2));
+        await session.FeedAsync("\r\nhi\r\nmore\r\n!");
+        await session.ResizeAsync(4, 4);
+        Assert.IsTrue(live.Capture());
+        Assert.IsTrue(past.Capture());
+        Assert.AreEqual("2345678", past.SelectedText());
+        Assert.AreEqual((uint)'1', past.Frame.Rows[0].Cells[0].Scalar);
+        Assert.AreEqual(live.Frame.History, live.Frame.Top);
+        await session.FeedAsync(string.Concat(Enumerable.Repeat("next\r\n", 50000)));
+        Assert.IsTrue(past.Capture());
+        Assert.AreEqual(0, past.Frame.Top);
+        Assert.IsNull(past.Selection);
+    }
+
+    [TestMethod]
+    [DataRow(TerminalResizePolicy.Manual, 80, 24)]
+    [DataRow(TerminalResizePolicy.Primary, 50, 20)]
+    [DataRow(TerminalResizePolicy.Smallest, 40, 20)]
+    public async Task ViewsShareOneSizeAndDetachFreezesIt(TerminalResizePolicy policy, int cols, int rows)
+    {
+        await using var session = new TerminalSession(new TerminalSessionOptions { ResizePolicy = policy });
+        using var first = session.Attach(() => { });
+        using var second = session.Attach(() => { });
+        await first.SetSizeAsync(50, 20, 8, 16);
+        await second.SetSizeAsync(40, 30, 8, 16);
+        Assert.AreEqual((cols, rows), (session.Columns, session.Rows));
+        first.Dispose();
+        await session.FeedAsync(".");
+        second.Dispose();
+        await session.FeedAsync(".");
+        Assert.AreEqual(policy == TerminalResizePolicy.Manual ? (80, 24) : (40, 30), (session.Columns, session.Rows));
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public void ObserversReceiveCoalescedStateAcrossScopeLifetimes()
+    {
+        using var session = new TerminalSession();
+        using (var ui = UITest.Mount(() => UI.Text(() => session.Title)))
+        {
+            var feed = session.FeedAsync("\e]2;first\a\e]2;second\a");
+            ui.RunUntil(() => feed.IsCompletedSuccessfully);
+            ui.RunUntilIdle();
+            ui.FindByText("second");
+        }
+        using var next = UITest.Mount(() => UI.Text(() => session.Title));
+        var update = session.FeedAsync("\e]2;third\a");
+        next.RunUntil(() => update.IsCompletedSuccessfully);
+        next.RunUntilIdle();
+        next.FindByText("third");
+    }
+
+    private sealed class Connection : ITerminalTransport
+    {
+        internal readonly StringBuilder Input = new();
+        internal readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool Block;
+        internal int Disposals;
+
+        public Task<int> ExitCode => Task.FromResult(0);
+
+        public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            await Task.Delay(-1, cancellationToken);
+            return 0;
+        }
+
+        public async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            if (Block)
+                await Task.Delay(-1, cancellationToken);
+            Input.Append(Encoding.UTF8.GetString(buffer.Span));
+        }
+
+        public ValueTask ResizeAsync(int cols, int rows, int cellWidth, int cellHeight, CancellationToken cancellationToken)
+            => default;
+
+        public ValueTask DisposeAsync()
+        {
+            Disposals++;
+            return default;
+        }
+    }
+}

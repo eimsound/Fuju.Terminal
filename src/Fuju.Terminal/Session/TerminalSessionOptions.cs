@@ -22,7 +22,7 @@ public sealed class TerminalSessionOptions
     public int CellWidth { get; init; } = 8;
     /// <summary>Initial cell height in pixels.</summary>
     public int CellHeight { get; init; } = 16;
-    /// <summary>Maximum scrollback rows.</summary>
+    /// <summary>Scrollback row budget. The engine evicts whole pages, so more rows can remain.</summary>
     public int HistoryLines { get; init; } = 10000;
     /// <summary>Native scrollback budget in bytes.</summary>
     public int HistoryBytes { get; init; } = 64 << 20;
