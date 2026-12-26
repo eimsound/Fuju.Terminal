@@ -219,7 +219,6 @@ internal sealed partial class UnixPty : PtyBackend
         Stop();
         await _poll.ConfigureAwait(false);
         Native.Close(_master, _wakeRead, _wakeWrite);
-        await ExitCode.ConfigureAwait(false);
     }
 
     [StructLayout(LayoutKind.Sequential)]

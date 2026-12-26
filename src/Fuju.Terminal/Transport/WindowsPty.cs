@@ -211,7 +211,6 @@ internal sealed class WindowsPty : PtyBackend
         }
         await _wait.ConfigureAwait(false);
         unsafe { Kernel.CloseHandle(_process); }
-        await ExitCode.ConfigureAwait(false);
     }
 
     [StructLayout(LayoutKind.Sequential)]

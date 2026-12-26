@@ -68,7 +68,10 @@ public sealed class LocalPtyTests
         }
 
         var draining = output.DrainAsync();
-        await terminal.DisposeAsync().AsTask().WaitAsync(token);
+        Task closing = terminal.DisposeAsync().AsTask();
+        Assert.AreSame(closing, terminal.DisposeAsync().AsTask());
+        Assert.Throws<ObjectDisposedException>(() => terminal.ResizeAsync(80, 24));
+        await closing.WaitAsync(token);
         await Assert.ThrowsAsync<OperationCanceledException>(() => draining);
         Assert.IsTrue(terminal.ExitCode.IsCompletedSuccessfully);
         await Assert.ThrowsAsync<ObjectDisposedException>(() => terminal.ReadAsync(new byte[1]).AsTask());

@@ -79,9 +79,14 @@ public sealed class LocalPty : ITerminalTransport
         try
         {
             arguments = integration.Prepare(options.ShellIntegration, file, arguments, env);
-            PtyBackend backend = windows
-                ? new WindowsPty(file, arguments, env, cwd, options)
-                : new UnixPty(file, arguments, env, cwd, options);
+            PtyBackend backend;
+            if (OperatingSystem.IsWindows())
+                backend = new WindowsPty(file, arguments, env, cwd, options);
+            else if (!OperatingSystem.IsBrowser() &&
+                (OperatingSystem.IsMacOS() || (OperatingSystem.IsLinux() && !OperatingSystem.IsAndroid())))
+                backend = new UnixPty(file, arguments, env, cwd, options);
+            else
+                throw new PlatformNotSupportedException();
             return new LocalPty(backend, integration);
         }
         catch
@@ -142,7 +147,7 @@ public sealed class LocalPty : ITerminalTransport
     {
         lock (_lifetime)
         {
-            ObjectDisposedException.ThrowIf(_shutdown.IsCancellationRequested, this);
+            ObjectDisposedException.ThrowIf(_disposal != null, this);
             return CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, token);
         }
     }
@@ -155,27 +160,39 @@ public sealed class LocalPty : ITerminalTransport
         ValidateSize(cols, rows, cellWidth, cellHeight);
         lock (_lifetime)
         {
-            ObjectDisposedException.ThrowIf(_shutdown.IsCancellationRequested, this);
+            ObjectDisposedException.ThrowIf(_disposal != null, this);
             _backend.Resize(cols, rows, cellWidth, cellHeight);
         }
         return default;
     }
 
-    /// <summary>Cancels outstanding I/O, terminates a running child and releases its terminal and startup files.</summary>
+    /// <summary>Cancels outstanding I/O, terminates a running child and releases its terminal and startup files.
+    /// Process wait errors are reported through <see cref="ExitCode"/>.</summary>
     public ValueTask DisposeAsync()
     {
+        TaskCompletionSource start;
         lock (_lifetime)
-            return new ValueTask(_disposal ??= CloseAsync());
+        {
+            if (_disposal != null)
+                return new ValueTask(_disposal);
+            start = new TaskCompletionSource();
+            _disposal = CloseAsync(start.Task);
+        }
+        // Publish the task before cancellation can reenter DisposeAsync.
+        start.SetResult();
+        return new ValueTask(_disposal);
     }
 
-    private async Task CloseAsync()
+    private async Task CloseAsync(Task start)
     {
+        await start.ConfigureAwait(false);
         _shutdown.Cancel();
         await _reads.WaitAsync().ConfigureAwait(false);
         await _writes.WaitAsync().ConfigureAwait(false);
         try
         {
             await _backend.DisposeAsync().ConfigureAwait(false);
+            await ((Task)ExitCode).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
         finally
         {
