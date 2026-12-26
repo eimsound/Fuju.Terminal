@@ -142,9 +142,7 @@ public sealed partial class TerminalNode
             float sx = owner._width / owner._cellWidth, sy = owner._height / owner._cellHeight;
             foreach (ref readonly var p in owner._placements.AsSpan(0, owner._placementCount))
             {
-                var plane = p.Z < -(1 << 30) ? EngineLayer.BelowBackground :
-                    p.Z < 0 ? EngineLayer.BelowText : EngineLayer.AboveText;
-                if (plane != layer || !owner._textures.TryGetValue(p.ImageId, out var texture))
+                if (p.Layer != layer || !owner._textures.TryGetValue(p.ImageId, out var texture))
                     continue;
                 // Virtual placements already describe a cropped run of U+10EEEE cells.
                 var source = new Rect(p.SourceX, p.SourceY, p.SourceWidth, p.SourceHeight);

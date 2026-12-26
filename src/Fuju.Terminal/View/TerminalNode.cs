@@ -192,7 +192,7 @@ public sealed partial class TerminalNode : Node
         UnmountInput();
         StopTimers();
         ClearImages();
-        _measured = default;
+        _measured = null;
         _accessible = null;
         _selection = null;
         StopSearch();

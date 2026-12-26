@@ -50,10 +50,10 @@ public sealed partial class TerminalNode
         }
     }
 
-    private static Color Resolve(PaintContext context, uint argb, int index, Color fallback)
+    private static Color Resolve(PaintContext context, uint argb, int? index, Color fallback)
     {
-        if ((uint)index < 16 && argb == TerminalTheme.Defaults[index])
-            return context.Theme.Get(TerminalTheme.Ansi(index));
+        if (index is int ansi and >= 0 and < 16 && argb == TerminalTheme.Defaults[ansi])
+            return context.Theme.Get(TerminalTheme.Ansi(ansi));
         return argb == 0 ? fallback : Color.Argb(argb);
     }
 
@@ -143,7 +143,7 @@ public sealed partial class TerminalNode
                 if (_glyphs.Length < _count + glyphs.Length)
                     Array.Resize(ref _glyphs, Math.Max(_count + glyphs.Length, _glyphs.Length * 2));
 
-                int last = -1;
+                int? last = null;
                 float origin = 0;
                 foreach (var glyph in glyphs)
                 {

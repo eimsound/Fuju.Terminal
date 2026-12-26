@@ -17,7 +17,7 @@ public sealed partial class TerminalNode
         Frame.Top + Math.Clamp((int)((local.Y - _origin.Y) / _height), 0, Frame.Rows.Length - 1));
 
     private bool ReportsMouse(KeyModifiers mods) =>
-        CanWrite && Frame.MouseTracking && ScrollOffset == 0 && (mods & KeyModifiers.Shift) == 0;
+        _view is { Frame.MouseTracking: true } && ScrollOffset == 0 && (mods & KeyModifiers.Shift) == 0;
 
     private void Mouse(EngineMouseAction action, EngineButton button, Point local, KeyModifiers mods)
     {
@@ -43,7 +43,7 @@ public sealed partial class TerminalNode
             _link(target);
             return;
         }
-        if (ReportsMouse(args.Modifiers))
+        if (ReportsMouse(args.Modifiers) && CanWrite)
         {
             _button = args.Button switch
             {
@@ -133,7 +133,7 @@ public sealed partial class TerminalNode
         int horizontal = Math.Clamp((int)_wheelX, -32, 32);
         _wheelY %= 1;
         _wheelX %= 1;
-        if (ReportsMouse(args.Modifiers))
+        if (ReportsMouse(args.Modifiers) && CanWrite)
         {
             var local = PointFromWindow(args.Position);
             for (int i = 0; i < Math.Abs(vertical); i++)
