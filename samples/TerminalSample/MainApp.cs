@@ -43,9 +43,10 @@ public sealed class MainApp : App
             }
         }
 
-        // The desktop event loop stops here. Finish releasing the child before the process exits.
-        Ending += () => Task.WhenAll(log.DisposeAsync().AsTask(),
-            shell?.DisposeAsync().AsTask() ?? Task.CompletedTask).GetAwaiter().GetResult();
+        // Only a desktop shell needs to wait for a child process on exit.
+        Ending += log.Dispose;
+        if (shell != null)
+            Ending += () => shell.DisposeAsync().AsTask().GetAwaiter().GetResult();
 
         return new Window("Terminal Sample", new Size(840, 600), () =>
         {
