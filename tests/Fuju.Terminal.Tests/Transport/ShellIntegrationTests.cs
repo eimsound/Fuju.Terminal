@@ -33,6 +33,19 @@ public sealed class ShellIntegrationTests
     }
 
     [TestMethod]
+    public void TokensStayOutOfShellCommandLines()
+    {
+        foreach (string shell in OperatingSystem.IsWindows() ? new[] { "pwsh.exe" } : ["bash", "zsh", "fish", "pwsh"])
+        {
+            using var integration = new ShellIntegration();
+            string[] arguments = integration.Prepare(ShellIntegrationMode.Required, shell, [], []);
+            Assert.IsFalse(string.IsNullOrEmpty(integration.Token), shell);
+            foreach (string argument in arguments)
+                Assert.IsFalse(argument.Contains(integration.Token, StringComparison.Ordinal), shell);
+        }
+    }
+
+    [TestMethod]
     public async Task InteractiveStartupPreservesProfilesAndReportsCommandBoundaries()
     {
         if (OperatingSystem.IsWindows())

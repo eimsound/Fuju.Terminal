@@ -45,10 +45,14 @@ internal sealed class ShellIntegration : IDisposable
                         Write(".zshenv", restore + "\n" + WithToken(Zsh));
                         env["ZDOTDIR"] = _directory!.FullName;
                         return args;
+                    // Keep the token out of the command line, which other local users can list.
                     case "fish" when !OperatingSystem.IsWindows():
-                        return ["-i", "-C", WithToken(Fish)];
+                        return ["-i", "-C", "source " + FishQuote(Write("integration.fish", WithToken(Fish)))];
                     case "pwsh":
-                        return [.. args, "-NoExit", "-Command", WithToken(PowerShell)];
+                        // A script block, unlike a script file, runs under any execution policy.
+                        string script = "'" + Write("integration.ps1", WithToken(PowerShell)).Replace("'", "''") + "'";
+                        return [.. args, "-NoExit", "-Command",
+                            ". ([ScriptBlock]::Create([IO.File]::ReadAllText(" + script + ")))"];
                     case "nu":
                         return ["--execute", "$env.config.shell_integration.osc7 = true; $env.config.shell_integration.osc133 = true"];
                 }
@@ -81,6 +85,9 @@ internal sealed class ShellIntegration : IDisposable
         File.WriteAllText(path, script.ReplaceLineEndings("\n"));
         return path;
     }
+
+    private static string FishQuote(string value) =>
+        "'" + value.Replace("\\", "\\\\").Replace("'", "\\'") + "'";
 
     public void Dispose()
     {
@@ -154,7 +161,8 @@ internal sealed class ShellIntegration : IDisposable
         if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then source "${ZDOTDIR-$HOME}/.zshenv"; fi
         [[ -o interactive && -o rcs ]] || return
         """ + "\n" + ReportDirectory + "\n" + """
-        __term_line_init() { printf '\033]133;B;aid=__TERM_TOKEN__\007'; }
+        # Continuation lines, vared and select also start the line editor.
+        __term_line_init() { [[ $CONTEXT == start ]] && printf '\033]133;B;aid=__TERM_TOKEN__\007'; return 0; }
         __term_precmd() {
             local result=$?
             if [[ ${__term_running-} ]]; then printf '\033]133;D;%d;aid=__TERM_TOKEN__\007' "$result"; fi
