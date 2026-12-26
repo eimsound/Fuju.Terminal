@@ -226,6 +226,25 @@ public sealed class TerminalEngineTests
         byte* extra, nuint extraSize, nint request) => 0;
 
     [TestMethod]
+    public void CallbacksCannotClearPinsButDisposedEnginesIgnoreThem()
+    {
+        var pin = new TerminalEngine.Pin();
+        TerminalEngine engine = null!;
+        engine = new TerminalEngine(12, 2, callback: (kind, a, b, data, extra) =>
+        {
+            engine.Clear(ref pin);
+            return default;
+        });
+        engine.Track(ref pin, 1, 0);
+        Assert.ThrowsExactly<InvalidOperationException>(() => engine.Write("\a"u8));
+        Assert.IsTrue(engine.Locate(pin, out int column, out _));
+        Assert.AreEqual(1, column);
+        engine.Dispose();
+        engine.Clear(ref pin);
+        Assert.IsFalse(pin.IsSet);
+    }
+
+    [TestMethod]
     public void EncodersFollowTerminalModesWithoutChangingCallerBytes()
     {
         using var engine = new TerminalEngine(20, 5, 8, 16);

@@ -82,8 +82,7 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
         internal Call(TerminalEngine owner)
         {
             ObjectDisposedException.ThrowIf(owner._handle == 0, owner);
-            if (owner._busy)
-                throw new InvalidOperationException("Terminal callbacks cannot reenter the engine.");
+            owner.ThrowIfBusy();
             _owner = owner;
             owner._busy = true;
         }
@@ -95,6 +94,12 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
             _owner._error = null;
             error?.Throw();
         }
+    }
+
+    private void ThrowIfBusy()
+    {
+        if (_busy)
+            throw new InvalidOperationException("Terminal callbacks cannot reenter the engine.");
     }
 
     [UnmanagedCallersOnly]
@@ -182,7 +187,14 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
         internal readonly bool IsSet => Handle != 0;
     }
 
+    // Clearing after disposal does nothing because disposal freed every pin.
     internal void Clear(ref Pin pin)
+    {
+        ThrowIfBusy();
+        Untrack(ref pin);
+    }
+
+    private void Untrack(ref Pin pin)
     {
         if (pin.IsSet && _pins.Remove(pin.Handle))
             EngineNative.Untrack(pin.Handle);
@@ -192,7 +204,7 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
     internal void Track(ref Pin pin, int column, int row)
     {
         using var call = new Call(this);
-        Clear(ref pin);
+        Untrack(ref pin);
         if ((uint)column >= Columns || (uint)row >= Grid.History + Rows)
             return;
         Check(EngineNative.Track(_handle, (ushort)column, row, out pin.Handle));
