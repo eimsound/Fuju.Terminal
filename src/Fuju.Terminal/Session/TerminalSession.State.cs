@@ -19,41 +19,41 @@ public sealed partial class TerminalSession
         new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.DropOldest });
     private readonly Channel<string> _writes = Channel.CreateBounded<string>(8);
 
-    // Only a UI read subscribes. A separate root keeps the delivery alive across
-    // remounts, and a headless producer never needs a dispatcher or a scope.
-    private Inbox<bool>? _updates;
-    private WeakReference<Scope>? _observedIn;
-    private bool _posted, _dirty;
+    private readonly Dictionary<SynchronizationContext, CancellationTokenRegistration> _observers = [];
+    private WeakReference<SynchronizationContext>? _posted;
+    private bool _dirty;
     private int _revision;
 
     private T Observe<T>(ref T field)
     {
         lock (_gate)
         {
-            if (SynchronizationContext.Current != null && Scope.CurrentScope is { } scope)
+            // CurrentScope is process-wide. Only Fuju installs its own scope
+            // context on the UI thread. A host worker can have a context too.
+            if (SynchronizationContext.Current is { } context &&
+                context.GetType().Assembly == typeof(Scope).Assembly &&
+                Scope.CurrentScope is { IsDisposed: false } scope)
             {
                 Track(ref _revision);
-                // A dispatcher can disappear with a delivery pending. The
-                // next live observer reschedules it on the new dispatcher.
-                if (_disposed == 0 && (_observedIn == null || !_observedIn.TryGetTarget(out var previous)
-                    || previous.IsDisposed))
-                {
-                    _observedIn = new(scope);
-                    _updates?.Dispose();
-                    var root = new Scope(null);
-                    _updates = root.Run(() => new Inbox<bool>(_ =>
-                    {
-                        lock (_gate)
-                            _posted = false;
-                        Changed(ref _revision);
-                        if (_disposed != 0 && !_running)
-                            root.Dispose();
-                    }));
-                    if (_posted)
-                        _updates.Send(true);
-                }
+                if (_disposed == 0 && !_observers.ContainsKey(context))
+                    _observers.Add(context, scope.CancellationToken.UnsafeRegister(_ => Unsubscribe(context), null));
             }
             return field;
+        }
+    }
+
+    private void Unsubscribe(SynchronizationContext context)
+    {
+        lock (_gate)
+        {
+            _observers.Remove(context);
+            if (_posted != null && _posted.TryGetTarget(out var target) && target == context)
+            {
+                // A closing dispatcher can drop a pending delivery.
+                _posted = null;
+                _dirty = true;
+                Publish();
+            }
         }
     }
 
@@ -62,11 +62,20 @@ public sealed partial class TerminalSession
         if (!_dirty)
             return;
         _dirty = false;
-        if (!_posted && _updates != null)
+        if (_posted != null || _observers.Count == 0)
+            return;
+        var context = _observers.Keys.First();
+        var delivery = _posted = new(context);
+        context.Post(_ =>
         {
-            _posted = true;
-            _updates.Send(true);
-        }
+            lock (_gate)
+            {
+                if (_posted != delivery)
+                    return;
+                _posted = null;
+            }
+            Changed(ref _revision);
+        }, null);
     }
 
     /// <summary>Whether the transport is still running or draining output.</summary>

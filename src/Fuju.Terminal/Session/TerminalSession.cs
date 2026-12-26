@@ -356,6 +356,9 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
                     _engine.Dispose();
                     _dirty = true;
                     Publish();
+                    foreach (var registration in _observers.Values)
+                        registration.Unregister();
+                    _observers.Clear();
                 }
                 _stop.Dispose();
             }

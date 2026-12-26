@@ -204,7 +204,17 @@ public sealed class TerminalSessionTests
     public async Task ObserversReceiveCoalescedStateAcrossScopeLifetimes()
     {
         await using var session = new TerminalSession();
-        using (var ui = UITest.Mount(() => UI.Text(() => session.Title)))
+        using (var ui = UITest.Mount(() => UI.Text(() =>
+        {
+            // The scope remains current globally during a concurrent host read.
+            var worker = Task.Run(() =>
+            {
+                SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+                return session.Title;
+            });
+            Assert.IsTrue(worker.Wait(Timeout));
+            return session.Title;
+        })))
         {
             var feed = session.FeedAsync("\e]2;first\a\e]2;second\a");
             ui.RunUntil(() => feed.IsCompletedSuccessfully);
