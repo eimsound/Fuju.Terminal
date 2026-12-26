@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Fuju.Terminal/Fuju.Terminal.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Fuju.Terminal.Tests/Fuju.Terminal.Tests.csproj" />
+  </Folder>
+</Solution>

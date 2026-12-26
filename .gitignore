@@ -1,0 +1,15 @@
+# Build output
+bin/
+obj/
+artifacts/
+/native/out/
+TestResults/
+
+# Editors and OS
+.vs/
+.idea/
+*.user
+.DS_Store
+
+# Python
+__pycache__/

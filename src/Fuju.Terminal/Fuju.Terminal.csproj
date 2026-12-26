@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>Fuju.Terminal</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <FujuFrameworkAssembly>true</FujuFrameworkAssembly>
+    <IsPackable>true</IsPackable>
+    <PackageTags>fuju;ui;terminal;native-aot</PackageTags>
+    <Description>Terminal control for Fuju applications.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Fuju" Version="$(FujuVersion)" />
+    <InternalsVisibleTo Include="Fuju.Terminal.Tests" />
+    <None Include="../../LICENSE;../../NOTICE;../../README.md" Pack="true" PackagePath="" Visible="false" />
+  </ItemGroup>
+
+</Project>
