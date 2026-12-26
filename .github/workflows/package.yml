@@ -39,7 +39,7 @@ jobs:
       fail-fast: false
       matrix:
         target: ${{ fromJSON(needs.plan.outputs.targets) }}
-    runs-on: ${{ matrix.target == 'aarch64-apple-darwin' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
       run:
@@ -52,17 +52,13 @@ jobs:
       - name: Install Zig
         working-directory: ${{ runner.temp }}
         run: |
-          case "$RUNNER_OS" in
-            Linux) host=x86_64-linux
-              sha=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;;
-            macOS) host=aarch64-macos
-              sha=75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d ;;
-          esac
           version=0.17.1
-          curl -fLsS --retry 3 "https://ziglang.org/download/$version/zig-$host-$version.tar.xz" -o zig.tar.xz
-          echo "$sha  zig.tar.xz" | shasum -a 256 -c -
+          dir=zig-x86_64-linux-$version
+          sha=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+          curl -fLsS --retry 3 "https://ziglang.org/download/$version/$dir.tar.xz" -o zig.tar.xz
+          echo "$sha  zig.tar.xz" | sha256sum -c -
           tar xf zig.tar.xz
-          echo "$PWD/zig-$host-$version" >> "$GITHUB_PATH"
+          echo "$PWD/$dir" >> "$GITHUB_PATH"
 
       - name: Install the Android NDK
         if: endsWith(matrix.target, '-android')
