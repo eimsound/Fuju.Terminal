@@ -16,6 +16,7 @@ lib=libfuju_terminal.a
 ziglib=libghostty-vt.a
 args=
 case "$target" in
+    --generate) ;;
     x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)
         triple=$arch-linux-gnu
         [ "$arch" != x86_64 ] || cpu=x86_64_v3
@@ -44,7 +45,7 @@ esac
 sha() {
     if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
 }
-mkdir -p "$cache" "$out"
+mkdir -p "$cache"
 src=$cache/$rev-$(sha ghostty.patch)
 if [ ! -d "$src" ]; then
     archive=$cache/ghostty.tar.gz
@@ -59,6 +60,20 @@ if [ ! -d "$src" ]; then
     echo 1.1.0 >"$stage/LIB_VERSION"
     mv "$stage" "$src"
 fi
+bindings=../src/Fuju.Terminal/Engine/EngineNative.g.cs
+generated=$(mktemp "$cache/bindings.XXXXXX")
+trap 'rm -f "$generated"' EXIT
+python3 bindings.py "$src/include" >"$generated"
+if [ "$target" = --generate ]; then
+    cat "$generated" >"$bindings"
+    exit 0
+fi
+if ! cmp -s "$generated" "$bindings"; then
+    echo "Engine bindings are stale. Run sh native/build.sh --generate" >&2
+    exit 1
+fi
+
+mkdir -p "$out"
 build=$cache/$target
 (cd "$src" && zig build fuju -Demit-lib-vt -Doptimize=ReleaseFast -Dstrip -Dsimd=false \
     -Dtarget="$triple" -Dcpu="$cpu" --prefix "$build")

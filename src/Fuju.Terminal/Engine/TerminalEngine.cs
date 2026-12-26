@@ -4,12 +4,6 @@ using System.Text;
 
 namespace Fuju.Terminal;
 
-internal enum EngineEvent
-{
-    Writeback, Bell, Title, WorkingDirectory, RenderHold, Reset, PromptStart, InputStart, OutputStart, CommandEnd,
-    UnknownApc, UnknownOsc, ClipboardWrite, ClipboardRead, Notification, Progress, Resize, ProgramStatus
-}
-
 internal readonly struct EngineReply(bool allowed, ReadOnlyMemory<byte> text = default)
 {
     internal readonly bool Allowed = allowed;
@@ -22,7 +16,6 @@ internal delegate EngineReply EngineCallback(int kind, int a, int b, ReadOnlySpa
 // copy any bytes they retain. Never call the engine from an effect.
 internal sealed unsafe partial class TerminalEngine : IDisposable
 {
-    private const int NoValue = -4, OutOfSpace = -3;
     private nint _handle;
     private GCHandle _context;
     private readonly EngineCallback? _callback;
@@ -127,9 +120,9 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
 
     private static void Check(int result)
     {
-        if (result == -1)
+        if (result == EngineNative.OutOfMemory)
             throw new OutOfMemoryException();
-        if (result != 0)
+        if (result != EngineNative.Success)
             throw new InvalidOperationException($"libghostty-vt returned {result}.");
     }
 
@@ -172,8 +165,8 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
     internal void SetColors(uint foreground, uint background, uint cursor, bool dark, ReadOnlySpan<uint> palette = default)
     {
         using var call = new Call(this);
-        if (!palette.IsEmpty && palette.Length != 256)
-            throw new ArgumentException("A terminal palette contains 256 colors.", nameof(palette));
+        if (!palette.IsEmpty && palette.Length != EngineNative.PaletteSize)
+            throw new ArgumentException($"A terminal palette contains {EngineNative.PaletteSize} colors.", nameof(palette));
         fixed (uint* p = palette)
             Check(EngineNative.Colors(_handle, foreground, background, cursor, dark ? 1 : 0, p));
         _last = null;
@@ -211,24 +204,24 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
         {
             int result = EngineNative.Pixels(_handle, placement.ImageId, placement.Generation,
                 out image, data, (nuint)destination.Length);
-            if (result == NoValue)
+            if (result == EngineNative.NoValue)
                 image = default;
-            else if (result != OutOfSpace)
+            else if (result != EngineNative.OutOfSpace)
                 Check(result);
-            return result == 0;
+            return result == EngineNative.Success;
         }
     }
 
     internal string ScreenText(bool includeHistory = false, bool unwrap = true) =>
-        Extract(includeHistory ? 2 : 1, 0, 0, 0, 0, false, unwrap);
+        Extract(includeHistory ? EngineNative.AreaHistory : EngineNative.AreaScreen, 0, 0, 0, 0, false, unwrap);
 
     // Selection endpoints are inclusive, with row zero at the start of history.
     internal string SelectText(int x, int y, int endX, int endY, bool rectangle = false, bool unwrap = true) =>
-        Extract(0, x, y, endX, endY, rectangle, unwrap);
+        Extract(EngineNative.AreaSelection, x, y, endX, endY, rectangle, unwrap);
 
     internal string? Hyperlink(int x, int y)
     {
-        string value = Extract(3, x, y, 0, 0, false, false);
+        string value = Extract(EngineNative.AreaHyperlink, x, y, 0, 0, false, false);
         return value.Length == 0 ? null : value;
     }
 
@@ -246,11 +239,11 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
             fixed (byte* data = _buffer)
             {
                 nuint len;
-                int result = area == 3
+                int result = area == EngineNative.AreaHyperlink
                     ? EngineNative.Hyperlink(_handle, (ushort)x, y, data, (nuint)_buffer.Length, out len)
                     : EngineNative.Text(_handle, area, (ushort)x, y, (ushort)x2, y2, rect ? 1 : 0,
                         unwrap ? 1 : 0, data, (nuint)_buffer.Length, out len);
-                if (result == NoValue)
+                if (result == EngineNative.NoValue)
                     return string.Empty;
                 if (!Retry(result, len))
                     return Encoding.UTF8.GetString(data, checked((int)len));
@@ -260,7 +253,7 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
 
     private bool Retry(int result, nuint length)
     {
-        if (result == OutOfSpace && length > (nuint)_buffer.Length)
+        if (result == EngineNative.OutOfSpace && length > (nuint)_buffer.Length)
         {
             _buffer = new byte[checked((int)length)];
             return true;
