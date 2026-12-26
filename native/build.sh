@@ -83,8 +83,10 @@ compile() {
     shift
     set -- -I"$src/include" -O3 -g0 -std=c11 -c "$file.c" -o "$build/$file.o" "$@"
     case "$target" in
-        *-apple-*) if [ "$(uname -s)" = Darwin ]; then
+        *-apple-*) if command -v xcrun >/dev/null; then
                 xcrun --sdk "$sdk" clang -target "$apple" "$@"
+            elif [ "$sdk" = macosx ]; then
+                zig cc -target "$triple" "$@"
             else
                 clang -ffreestanding -I"$src/pkg/wuffs/include" -target "$apple" "$@"
             fi ;;
@@ -98,10 +100,8 @@ compile terminal
 set -- "$build/terminal.o"
 case "$target" in
     *-linux-gnu|*-apple-darwin)
-        if [ -f pty.c ]; then
-            compile pty
-            set -- "$@" "$build/pty.o"
-        fi ;;
+        compile pty
+        set -- "$@" "$build/pty.o" ;;
 esac
 # Zig stores absolute paths as archive member names. Repack with basenames.
 objects=$(mktemp -d "$build/objects.XXXXXX")

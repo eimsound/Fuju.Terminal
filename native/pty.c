@@ -15,7 +15,13 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
+#if __has_include(<util.h>)
 #include <util.h>
+#else
+// Zig's Darwin headers omit util.h. libSystem provides forkpty.
+#include <termios.h>
+pid_t forkpty(int *, char *, struct termios *, struct winsize *);
+#endif
 #else
 #include <dirent.h>
 #include <pty.h>

@@ -17,7 +17,7 @@ the module name `fuju_terminal`. Ship `THIRD-PARTY-NOTICES.txt` with it.
 | --- | --- | --- |
 | linux-x64 | x86_64-unknown-linux-gnu | Zig, x86-64-v3 output |
 | linux-arm64 | aarch64-unknown-linux-gnu | Zig |
-| osx-arm64 | aarch64-apple-darwin | macOS with Xcode for the PTY |
+| osx-arm64 | aarch64-apple-darwin | Zig on Linux or Xcode on macOS |
 | ios-arm64 | aarch64-apple-ios | Clang |
 | iossimulator-arm64 | aarch64-apple-ios-sim | Clang |
 | win-x64 | x86_64-pc-windows-msvc | Clang with the MSVC target, x86-64-v3 output |
@@ -26,7 +26,11 @@ the module name `fuju_terminal`. Ship `THIRD-PARTY-NOTICES.txt` with it.
 | browser-wasm | wasm32-unknown-emscripten | emcc from the .NET Emscripten toolchain |
 
 The archive is `libfuju_terminal.a`, `fuju_terminal.lib` on Windows or
-`fuju_terminal.a` on the web. Linux and macOS include `native/pty.c` when present.
+`fuju_terminal.a` on the web. Linux and macOS include `native/pty.c`. On Linux,
+Zig's Darwin headers suffice to compile the macOS archive. On macOS, the build
+uses the SDK headers through `xcrun`. macOS provides `forkpty` in libSystem.
+To link and run a Fuju app on a Mac, use [macOS 27 and Xcode 27](../docs/building.md#build-and-test-on-a-desktop).
+
 Set `NDK` or `ANDROID_NDK_HOME` to the versioned NDK directory. Android builds
 also link `libfuju_terminal.so` with 16 KiB load alignment for APKs. The
 linux-bionic Native AOT link uses the Android arm64 archive.
