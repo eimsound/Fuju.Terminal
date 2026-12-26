@@ -28,7 +28,7 @@ public sealed partial class TerminalSession
 
     private readonly Dictionary<Scope, StateObserver> _observers = [];
     private Scope? _pending;
-    private bool _dirty;
+    private bool _dirty, _closingObservers;
     private int _revision;
 
     private T Observe<T>(ref T field)
@@ -66,6 +66,8 @@ public sealed partial class TerminalSession
                 _pending = null;
                 _dirty = true;
                 Publish();
+                if (_closingObservers)
+                    CloseObservers();
             }
         }
     }
@@ -77,13 +79,18 @@ public sealed partial class TerminalSession
             if (_pending != scope)
                 return;
             _pending = null;
+            if (_closingObservers)
+                CloseObservers();
         }
         Changed(ref _revision);
     }
 
+    // Teardown publishes a final change; observers stay open until it is delivered.
     private void CloseObservers()
     {
-        _pending = null;
+        _closingObservers = true;
+        if (_pending != null)
+            return;
         foreach (var observer in _observers.Values)
         {
             observer.Inbox.Dispose();

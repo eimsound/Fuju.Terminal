@@ -294,7 +294,9 @@ public sealed partial class TerminalSession
             {
                 await owner.QueueAsync(update, default).ConfigureAwait(false);
             }
-            catch (ObjectDisposedException) when (_detached || owner._disposed != 0) { }
+            // Teardown cancels queued and running updates as well as rejecting new ones.
+            catch (Exception e) when (e is ObjectDisposedException or OperationCanceledException &&
+                                      (_detached || owner._disposed != 0)) { }
         }
 
         // Detach is synchronous. Observe failures from best-effort transport

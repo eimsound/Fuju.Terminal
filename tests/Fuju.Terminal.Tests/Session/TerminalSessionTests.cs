@@ -386,13 +386,40 @@ public sealed class TerminalSessionTests
         next.FindByText("third");
     }
 
+    [TestMethod]
+    public void DisposalReachesObserversOfARunningSession()
+    {
+        var session = new TerminalSession(new Connection());
+        using var ui = UITest.Mount(() => UI.Text(() => session.IsRunning ? "running" : "stopped"));
+        ui.FindByText("running");
+        // Block the UI thread so teardown finishes before any delivery runs.
+        Assert.IsTrue(session.DisposeAsync().AsTask().Wait(Timeout));
+        ui.RunUntilIdle();
+        ui.FindByText("stopped");
+    }
+
+    [TestMethod]
+    public async Task DisposalSettlesRunningAndQueuedViewUpdatesQuietly()
+    {
+        var connection = new Connection { BlockResize = true };
+        var session = new TerminalSession(connection);
+        var view = session.Attach(() => { });
+        var resize = view.SetSizeAsync(100, 30, 8, 16);
+        await connection.Resizing.Task.WaitAsync(Timeout);
+        var focus = view.SetFocusAsync(true);
+        await session.DisposeAsync().AsTask().WaitAsync(Timeout);
+        await resize.WaitAsync(Timeout);
+        await focus.WaitAsync(Timeout);
+    }
+
     private sealed class Connection : ITerminalTransport
     {
         internal readonly StringBuilder Input = new();
         internal readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Echo = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Resizing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _reads;
-        internal bool Block;
+        internal bool Block, BlockResize;
         internal int Disposals;
 
         public bool ReportsProcessExit { get; init; }
@@ -419,8 +446,12 @@ public sealed class TerminalSessionTests
             Input.Append(Encoding.UTF8.GetString(buffer.Span));
         }
 
-        public ValueTask ResizeAsync(int cols, int rows, int cellWidth, int cellHeight, CancellationToken cancellationToken)
-            => default;
+        public async ValueTask ResizeAsync(int cols, int rows, int cellWidth, int cellHeight, CancellationToken cancellationToken)
+        {
+            Resizing.TrySetResult();
+            if (BlockResize)
+                await Task.Delay(-1, cancellationToken);
+        }
 
         public ValueTask DisposeAsync()
         {
