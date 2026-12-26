@@ -20,10 +20,16 @@ For Linux arm64, substitute `aarch64-unknown-linux-gnu`. The x64 builds require 
 On Windows x64, build `x86_64-pc-windows-msvc` on Linux with Clang and copy that target directory
 under `native/out/` on Windows. Install the Visual Studio C++ build tools and Windows SDK for linking.
 
-On Apple silicon, build `aarch64-apple-darwin` on macOS with Xcode selected in `xcode-select`.
-The PTY uses the macOS SDK. Building and running a Fuju application requires macOS 27 and Xcode 27
-with the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). The public macOS runner
-only compiles the arm64 archive with the 27.0 deployment target.
+Build the Apple silicon archive, including the PTY, on Linux with Zig or on macOS with Xcode.
+The Linux build uses Zig's Darwin headers and needs no Apple SDK.
+
+```sh
+sh native/build.sh aarch64-apple-darwin
+```
+
+If you cross-compile, copy `native/out/aarch64-apple-darwin/` to the same location on the Mac.
+To link and run a Fuju application on the Mac, use macOS 27 and Xcode 27 with the Metal toolchain
+(`xcodebuild -downloadComponent MetalToolchain`).
 
 The library builds independently of the archives. For tests and samples, [Directory.Build.targets](../Directory.Build.targets)
 imports the same [Fuju.Terminal.targets](../src/Fuju.Terminal/build/Fuju.Terminal.targets) that NuGet
@@ -69,7 +75,7 @@ dotnet pack src/Fuju.Terminal -c Release -p:RequireAllTerminalTargets=true
 ```
 
 [Build and test](../.github/workflows/build.yml) runs on pull requests and pushes to `main`.
-It builds every archive in the [project](../src/Fuju.Terminal/Fuju.Terminal.csproj), checks
+It builds every archive in the [project](../src/Fuju.Terminal/Fuju.Terminal.csproj) on Linux x64, checks
 the packed files and Android alignment, and builds the solution and runs tests on Linux x64,
 Linux arm64 and Windows x64. A skipped test fails the job.
 
