@@ -1,5 +1,6 @@
 using System.Text;
 using Fuju.Accessibility;
+using Fuju.Input;
 using Fuju.Platform;
 using Fuju.Testing;
 using Fuju.Theming;
@@ -129,11 +130,17 @@ public sealed class TerminalNodeTests
         ui.Window.CompositionUpdate("ni", 2, 0);
         ui.Window.Type("你");
         ui.Window.CompositionEnd();
-        ui.Find<TerminalNode>().ReadOnly();
-        ui.Type("blocked");
+        var terminal = ui.Find<TerminalNode>();
+        ui.Window.CompositionStart();
+        ui.Window.CompositionUpdate("ma", 2, 0);
+        terminal.ReadOnly();
         ui.Press(Key.Enter);
+        terminal.ReadOnly(false);
+        ui.Window.Type("吗");
+        ui.Window.CompositionEnd();
+        ui.Type("ok");
         ui.Await(session.SendTextAsync("!"));
-        Assert.AreEqual("\e[200~paste\e[201~\eOA你!", connection.Input);
+        Assert.AreEqual("\e[200~paste\e[201~\eOA你ok!", connection.Input);
     }
 
     [TestMethod]
@@ -195,12 +202,45 @@ public sealed class TerminalNodeTests
         ui.Window.KeyDown('a');
         ui.Window.Type("a");
         ui.Window.KeyUp('a');
+        var terminal = ui.Find<TerminalNode>();
+        terminal.ReadOnly();
+        ui.Type("blocked");
+        terminal.ReadOnly(false);
         ui.WindowFocused = false;
         ui.Await(session.SendTextAsync("!"));
         Assert.AreEqual("\e[I\e[97u\e[97;1:3u\e[O!", connection.Input);
     }
 
-    private sealed class Connection : ITerminalTransport
+    [TestMethod]
+    public async Task DetachedTargetCannotSendTextOrHandleClipboardCommands()
+    {
+        var connection = new Connection();
+        await using var session = new TerminalSession(connection, FixedGrid());
+        ITextInputTarget detached;
+        using (var ui = UITest.Mount(() => TerminalUI.Terminal(session)))
+            detached = ui.Find<TerminalNode>();
+        detached.OnTextInput("stale");
+        Assert.IsFalse(detached.OnTextCommand(TextCommand.SelectAll, false));
+        await session.SendTextAsync("!");
+        Assert.AreEqual("!", connection.Input);
+    }
+
+    [TestMethod]
+    public async Task ShortcutReportsTransportFailureToTheViewHost()
+    {
+        var failure = new IOException("Disconnected");
+        await using var session = new TerminalSession(new Connection(failure), FixedGrid());
+        Exception? reported = null;
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session)
+            .OnError(error => reported = error).TestId("terminal"));
+        ui.Focus("terminal");
+        ui.Platform.TestClipboard.Text = "paste";
+        ui.Press('v', KeyModifiers.Control | KeyModifiers.Shift);
+        ui.RunUntil(() => reported != null);
+        Assert.AreSame(failure, reported);
+    }
+
+    private sealed class Connection(Exception? failure = null) : ITerminalTransport
     {
         private readonly StringBuilder _input = new();
         internal string Input => _input.ToString();
@@ -214,6 +254,8 @@ public sealed class TerminalNodeTests
 
         public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
         {
+            if (failure != null)
+                return ValueTask.FromException(failure);
             _input.Append(Encoding.UTF8.GetString(buffer.Span));
             return ValueTask.CompletedTask;
         }

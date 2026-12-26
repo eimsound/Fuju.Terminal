@@ -23,9 +23,9 @@ public sealed partial class TerminalNode
     {
         if (!CanWrite)
             return;
-        _ = Session.MouseAsync(action, button,
+        Observe(Session.MouseAsync(action, button,
             Math.Max(0, (local.X - _origin.X) * _cellWidth / _width), Math.Max(0, (local.Y - _origin.Y) * _cellHeight / _height),
-            mods, action == EngineMouseAction.Motion && button != EngineButton.None);
+            mods, action == EngineMouseAction.Motion && button != EngineButton.None));
     }
 
     private void Press(PointerEventArgs args)
@@ -120,7 +120,7 @@ public sealed partial class TerminalNode
         if (!_anchor.Equals(end) && _anchor.Column < Frame.Columns && _anchor.Row < Frame.History + Frame.Rows.Length)
             Selection = new(_anchor, end, _rectangle);
         if (released && _copyOnSelect && Selection != null)
-            _ = CopyAsync();
+            Observe(CopyAsync());
     }
 
     private void Scroll(ScrollEventArgs args)
@@ -144,7 +144,7 @@ public sealed partial class TerminalNode
         else if (Frame.Alternate && CanWrite && _view!.Mode(1007))
         {
             for (int i = 0; i < Math.Abs(vertical); i++)
-                _ = Session.SendKeyAsync(vertical < 0 ? KeyCode.ArrowUp : KeyCode.ArrowDown);
+                Observe(Session.SendKeyAsync(vertical < 0 ? KeyCode.ArrowUp : KeyCode.ArrowDown));
         }
         else if (vertical != 0)
             ScrollBy(-vertical);

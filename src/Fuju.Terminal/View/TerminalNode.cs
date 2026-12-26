@@ -24,6 +24,8 @@ public sealed partial class TerminalNode : Node
     private bool _readOnly, _copyOnSelect;
     private Func<KeyEvent, bool>? _reserve;
     private Action<string>? _link;
+    private Action<Exception>? _error;
+    private int _pasteVersion;
     private TerminalCursorShape _shape;
     private bool? _blink;
 
@@ -53,11 +55,42 @@ public sealed partial class TerminalNode : Node
     /// <summary>Prevent input to the program while retaining local navigation and copying.</summary>
     public TerminalNode ReadOnly(bool value = true)
     {
+        if (_readOnly == value)
+            return this;
         _readOnly = value;
-        if (_view != null)
-            ReportFocus(Focused);
+        if (value)
+        {
+            _pasteVersion++;
+            ClearInput(ignoreComposition: true);
+            if (_observer?.Pressed == this && _button != EngineButton.None)
+                _observer.Pressed = null;
+            _overlay.InvalidatePaint();
+        }
         InvalidateSemantics();
         return this;
+    }
+
+    /// <summary>Handle failures of input, clipboard, focus and resize operations started by the view.</summary>
+    /// <remarks>Without a handler the exception propagates on the UI thread. Calls the host awaits directly
+    /// report errors through their returned tasks.</remarks>
+    public TerminalNode OnError(Action<Exception>? handler)
+    {
+        _error = handler;
+        return this;
+    }
+
+    // Event callbacks cannot return the task to Fuju. Keep the original handler across detach.
+    private async void Observe(Task operation)
+    {
+        var handler = _error;
+        try
+        {
+            await operation;
+        }
+        catch (Exception error) when (handler != null)
+        {
+            handler(error);
+        }
     }
 
     /// <summary>Copy completed pointer selections to the clipboard.</summary>
@@ -127,13 +160,14 @@ public sealed partial class TerminalNode : Node
         WindowHost?.Clipboard is { } clipboard && SelectedText is { Length: > 0 } text &&
         await clipboard.SetTextAsync(text);
 
-    private bool CanWrite => !_readOnly && IsEffectivelyEnabled && Session.CanWrite;
+    private bool CanWrite => _view != null && !_readOnly && IsEffectivelyEnabled && Session.CanWrite;
 
     /// <summary>Paste clipboard text using the program's current paste mode.</summary>
     public async Task PasteAsync()
     {
-        if (CanWrite && _view is { } view && WindowHost?.Clipboard is { } clipboard &&
-            await clipboard.GetTextAsync() is { Length: > 0 } text && view == _view && CanWrite)
+        int version = _pasteVersion;
+        if (CanWrite && WindowHost?.Clipboard is { } clipboard &&
+            await clipboard.GetTextAsync() is { Length: > 0 } text && version == _pasteVersion && CanWrite)
         {
             ScrollToBottom();
             await Session.PasteAsync(text);
@@ -154,6 +188,7 @@ public sealed partial class TerminalNode : Node
     /// <inheritdoc/>
     protected override void OnUnmount()
     {
+        _pasteVersion++;
         UnmountInput();
         StopTimers();
         ClearImages();

@@ -55,7 +55,7 @@ public sealed partial class TerminalNode
         if (_view != null && _viewport.Width > 0 && _viewport.Height > 0 && !_measured.Same(measured))
         {
             _measured = measured;
-            _ = _view.SetSizeAsync(columns, rows, measured.CellWidth, measured.CellHeight);
+            Observe(_view.SetSizeAsync(columns, rows, measured.CellWidth, measured.CellHeight));
         }
 
         bool reflow = _font.Font != previousFont.Font || _font.Size != previousFont.Size ||
