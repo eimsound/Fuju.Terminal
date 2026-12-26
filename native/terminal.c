@@ -29,8 +29,12 @@ const GhosttyAllocator fuju_wasm_allocator = {.vtable = &wasm_vtable};
 #define CELL(name, ptr) ghostty_render_state_row_cells_get(e->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_##name, ptr)
 
 typedef struct {
-    uint32_t scalar, first, count, fg, bg, underline, flags, width, semantic, link;
+    uint32_t scalar, first, count, fg, bg, underline, flags, width, semantic, metadata;
 } Cell;
+
+// Bit zero marks a hyperlink. Each nine-bit field stores a palette index
+// plus one, leaving zero for inherited and truecolor values.
+enum { FG_SHIFT = 1, BG_SHIFT = 10, UL_SHIFT = 19 };
 
 typedef struct {
     uint64_t id[2];
@@ -299,7 +303,7 @@ static int read_cell(Engine *e, Cell *out, const GhosttyRenderStateColors *color
     TRY(ghostty_cell_get(cell, GHOSTTY_CELL_DATA_SEMANTIC_CONTENT, &semantic_content));
     TRY(ghostty_cell_get(cell, GHOSTTY_CELL_DATA_HAS_HYPERLINK, &link));
     TRY(CELL(HAS_STYLING, &styled));
-    *out = (Cell){.width = width, .semantic = semantic_content, .link = link, .first = (uint32_t)e->used};
+    *out = (Cell){.width = width, .semantic = semantic_content, .metadata = link, .first = (uint32_t)e->used};
     if (tag == GHOSTTY_CELL_CONTENT_CODEPOINT || tag == GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME)
         TRY(ghostty_cell_get(cell, GHOSTTY_CELL_DATA_CODEPOINT, &out->scalar));
     if (tag == GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME) {
@@ -323,13 +327,26 @@ static int read_cell(Engine *e, Cell *out, const GhosttyRenderStateColors *color
         GhosttyStyle style;
         TRY(CELL(STYLE, &style));
         out->flags = style.flags;
+        if (style.fg_color.tag == GHOSTTY_STYLE_COLOR_PALETTE)
+            out->metadata |= (style.fg_color.value.palette + 1u) << FG_SHIFT;
+        if ((tag == GHOSTTY_CELL_CONTENT_CODEPOINT || tag == GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME) &&
+            style.bg_color.tag == GHOSTTY_STYLE_COLOR_PALETTE)
+            out->metadata |= (style.bg_color.value.palette + 1u) << BG_SHIFT;
         GhosttyStyleColor ul = style.underline_color;
         if (ul.tag == GHOSTTY_STYLE_COLOR_RGB) out->underline = rgb(ul.value.rgb);
-        if (ul.tag == GHOSTTY_STYLE_COLOR_PALETTE) out->underline = rgb(colors->palette[ul.value.palette]);
+        if (ul.tag == GHOSTTY_STYLE_COLOR_PALETTE) {
+            out->metadata |= (ul.value.palette + 1u) << UL_SHIFT;
+            out->underline = rgb(colors->palette[ul.value.palette]);
+        }
         GhosttyColorRgb fg;
         if (CELL(FG_COLOR, &fg) == GHOSTTY_SUCCESS) out->fg = rgb(fg);
     }
-    if (styled || tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE || tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
+    if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
+        GhosttyColorPaletteIndex index;
+        TRY(ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_PALETTE, &index));
+        out->metadata |= (index + 1u) << BG_SHIFT;
+        out->bg = rgb(colors->palette[index]);
+    } else if (styled || tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
         GhosttyColorRgb bg;
         if (CELL(BG_COLOR, &bg) == GHOSTTY_SUCCESS) out->bg = rgb(bg);
     }

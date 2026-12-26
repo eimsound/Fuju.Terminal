@@ -84,7 +84,9 @@ timeout. Consume or copy the frame before reusing it. Use `frame.Top + y` for
 hyperlinks and selection coordinates. These refer to the current screen including
 history. Selection endpoints are inclusive.
 
-Cell colors are ARGB or zero for inherited color. Use the grapheme when present,
+Cell colors are ARGB or zero for inherited color. `ForegroundIndex`,
+`BackgroundIndex` and `UnderlineIndex` are 0 through 255 for palette entries
+and -1 for truecolor or inherited values. Use the grapheme when present,
 otherwise the scalar. Skip wide spacers and U+10EEEE glyphs. Ghostty resolves
 virtual cells into image placements. Draw images in layer and Z order, clipping
 to the viewport. Cache pixels by image ID and generation. An empty destination

@@ -37,6 +37,36 @@ public sealed class TerminalEngineTests
     }
 
     [TestMethod]
+    public void PaletteIndicesDistinguishMatchingTruecolorAndInheritedColors()
+    {
+        using var engine = new TerminalEngine(12, 2);
+        var palette = new uint[256];
+        palette[0] = 0xff010203;
+        palette[255] = 0xff040506;
+        palette[7] = 0xff070809;
+        engine.SetColors(palette[0], palette[255], 0, true, palette);
+        engine.Write("\e[4;30;48;5;255;58;5;7mA\e[38;2;1;2;3;48;2;4;5;6;58;2;7;8;9mB\e[0mC\e[40m\e[K"u8);
+        var frame = new EngineFrame();
+        engine.Capture(frame, 0, 0);
+        var cells = frame.Rows[0].Cells;
+        Assert.AreEqual(0, cells[0].ForegroundIndex);
+        Assert.AreEqual(255, cells[0].BackgroundIndex);
+        Assert.AreEqual(7, cells[0].UnderlineIndex);
+        Assert.IsFalse(cells[0].HasHyperlink);
+        Assert.AreEqual(cells[1].Foreground, cells[0].Foreground);
+        Assert.AreEqual(cells[1].Background, cells[0].Background);
+        Assert.AreEqual(cells[1].UnderlineColor, cells[0].UnderlineColor);
+        foreach (ref readonly var cell in cells[1..3])
+        {
+            Assert.AreEqual(-1, cell.ForegroundIndex);
+            Assert.AreEqual(-1, cell.BackgroundIndex);
+            Assert.AreEqual(-1, cell.UnderlineIndex);
+        }
+        Assert.AreEqual(0, cells[3].BackgroundIndex);
+        Assert.AreEqual(palette[0], cells[3].Background);
+    }
+
+    [TestMethod]
     public void HyperlinksExpireWithTheGridAndColumnsMustFitTheNativeCoordinate()
     {
         using var engine = new TerminalEngine(12, 2);

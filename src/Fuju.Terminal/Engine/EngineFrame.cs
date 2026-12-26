@@ -27,9 +27,12 @@ internal struct EngineCell
     private uint _flags;
     internal EngineWidth Width;
     internal EngineSemantic Semantic;
-    private int _link;
+    private uint _metadata;
 
-    internal readonly bool HasHyperlink => _link != 0;
+    internal readonly bool HasHyperlink => (_metadata & 1) != 0;
+    internal readonly int ForegroundIndex => (int)((_metadata >> 1) & 511) - 1;
+    internal readonly int BackgroundIndex => (int)((_metadata >> 10) & 511) - 1;
+    internal readonly int UnderlineIndex => (int)((_metadata >> 19) & 511) - 1;
     internal readonly bool IsImagePlaceholder => Scalar == 0x10EEEE;
     internal readonly EngineStyle Style => (EngineStyle)(_flags & 255);
     internal readonly EngineUnderline Underline => (EngineUnderline)((_flags >> 8) & 7);
