@@ -145,7 +145,10 @@ public sealed partial class TerminalSession
                 {
                     if (_detached || owner._disposed != 0 || First == null || Last == null)
                         return null;
-                    int history = owner.Inspect(0).History;
+                    var frame = owner.Inspect(0);
+                    if (frame.Alternate != First.Alternate)
+                        return null;
+                    int history = frame.History;
                     if (owner.Locate(First, history) && owner.Locate(Last, history))
                         return new(First.Point, Last.Point, _rectangle);
                     First = Last = null;

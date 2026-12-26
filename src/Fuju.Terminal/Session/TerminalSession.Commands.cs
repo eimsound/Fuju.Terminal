@@ -63,7 +63,7 @@ public sealed partial class TerminalSession
         {
             int i = bytes.IndexOfAny((byte)7, (byte)'\\');
             int length = i < 0 ? bytes.Length : i + 1;
-            _engine.Write(bytes[..length]);
+            WriteWithAnchors(bytes[..length]);
             bytes = bytes[length..];
             if (_marker is { } kind)
             {

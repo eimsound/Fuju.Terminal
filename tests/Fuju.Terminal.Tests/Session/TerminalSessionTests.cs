@@ -172,6 +172,39 @@ public sealed class TerminalSessionTests
     }
 
     [TestMethod]
+    public async Task PrimaryAnchorsSurviveResizingTheAlternateScreen()
+    {
+        await using var session = new TerminalSession(new TerminalSessionOptions { Columns = 6, Rows = 4 });
+        using var view = session.Attach(() => { });
+        await session.FeedAsync("old\r\nolder\r\nabcdefghi\r\nxyz\r\n!");
+        Assert.IsTrue(view.Capture(1));
+        view.Selection = new(new(1, 2), new(1, 3));
+        await session.FeedAsync("\e[?1049");
+        await session.FeedAsync("hfullscreen");
+        await session.ResizeAsync(4, 5);
+        Assert.IsTrue(view.Capture());
+        Assert.IsNull(view.Selection);
+        await session.FeedAsync("\e[?1049l");
+        Assert.IsTrue(view.Capture());
+        Assert.AreEqual("bcdefgh", view.SelectedText());
+        Assert.AreEqual((uint)'o', view.Frame.Rows[0].Cells[0].Scalar);
+    }
+
+    [TestMethod]
+    public async Task InsertAndScrollDownMoveSelectionWithHistory()
+    {
+        await using var session = new TerminalSession(new TerminalSessionOptions { Columns = 6, Rows = 4 });
+        using var view = session.Attach(() => { });
+        await session.FeedAsync("old\r\nolder\r\nabc\r\ndef\r\nxyz\r\n!");
+        Assert.IsTrue(view.Capture());
+        view.Selection = new(new(0, 2), new(2, 2));
+        await session.FeedAsync("\e[H\e[L\e[1");
+        await session.FeedAsync("T");
+        Assert.AreEqual("abc", view.SelectedText());
+        Assert.AreEqual(4, view.Selection?.Start.Row);
+    }
+
+    [TestMethod]
     public async Task CellMetricsBelongToTheCapturedGridUntilTheNextPull()
     {
         await using var session = new TerminalSession(new TerminalSessionOptions
