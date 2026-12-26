@@ -1,0 +1,133 @@
+name: Package
+
+on:
+  workflow_call:
+    inputs:
+      suffix:
+        type: string
+        default: ''
+      release:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: 1
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - id: plan
+        shell: bash
+        run: |
+          targets=$(dotnet msbuild src/Fuju.Terminal -getItem:TerminalTarget | jq -ce '[.Items.TerminalTarget[].Identity]')
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    runs-on: ${{ matrix.target == 'aarch64-apple-darwin' && 'macos-26' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Zig
+        working-directory: ${{ runner.temp }}
+        run: |
+          case "$RUNNER_OS" in
+            Linux) host=x86_64-linux
+              sha=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;;
+            macOS) host=aarch64-macos
+              sha=75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d ;;
+          esac
+          version=0.17.1
+          curl -fLsS --retry 3 "https://ziglang.org/download/$version/zig-$host-$version.tar.xz" -o zig.tar.xz
+          echo "$sha  zig.tar.xz" | shasum -a 256 -c -
+          tar xf zig.tar.xz
+          echo "$PWD/zig-$host-$version" >> "$GITHUB_PATH"
+
+      - name: Install the Android NDK
+        if: endsWith(matrix.target, '-android')
+        run: |
+          ndk=27.1.12297006
+          sdkmanager=$(printf '%s\n' "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)
+          yes | "$sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager" "ndk;$ndk"
+          echo "NDK=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: endsWith(matrix.target, '-emscripten')
+        with:
+          global-json-file: global.json
+
+      - name: Compile the archive
+        run: |
+          python3 -c 'import sys; sys.version_info >= (3, 9) or sys.exit("Binding verification requires Python 3.9 or later")'
+          if [[ "$TARGET" == *-emscripten ]]; then
+            dotnet workload install wasm-tools
+            bash build/wasm.sh
+          else
+            sh native/build.sh "$TARGET"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.target }}
+          path: native/out/
+          if-no-files-found: error
+
+  pack:
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: native/out
+
+      - name: Pack all targets and verify the package
+        shell: bash
+        env:
+          VersionSuffix: ${{ inputs.suffix }}
+          FujuRelease: ${{ inputs.release }}
+        run: |
+          dotnet pack src/Fuju.Terminal -c Release -p:RequireAllTerminalTargets=true
+          packages=artifacts/package/release
+          unzip -q "$packages"/*.nupkg -d "$RUNNER_TEMP/check"
+          diff -r native/out "$RUNNER_TEMP/check/out"
+          cmp src/Fuju.Terminal/build/Fuju.Terminal.targets "$RUNNER_TEMP/check/buildTransitive/Fuju.Terminal.targets"
+          cmp native/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/check/THIRD-PARTY-NOTICES.txt"
+          for lib in "$RUNNER_TEMP/check"/out/*-android/*.so; do
+            readelf -lW "$lib" | awk '$1 == "LOAD" { seen=1; if ($NF != "0x4000") bad=1 } END { exit (!seen || bad) }'
+          done
+          unzip -t "$packages"/*.snupkg
+          ls -l "$packages" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: artifacts/package/release/*
+          if-no-files-found: error

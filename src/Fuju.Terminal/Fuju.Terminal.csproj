@@ -12,7 +12,32 @@
   <ItemGroup>
     <PackageReference Include="Fuju" Version="$(FujuVersion)" />
     <InternalsVisibleTo Include="Fuju.Terminal.Tests" />
+    <None Update="build/Fuju.Terminal.targets" Pack="true" PackagePath="buildTransitive/Fuju.Terminal.targets" />
+    <None Include="../../native/THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="" Visible="false" />
     <None Include="../../LICENSE;../../NOTICE;../../README.md" Pack="true" PackagePath="" Visible="false" />
   </ItemGroup>
+
+  <!-- CI builds each TerminalTarget. Only the files declared here belong in the package. -->
+  <ItemGroup>
+    <TerminalTarget Include="x86_64-unknown-linux-gnu;aarch64-unknown-linux-gnu;aarch64-apple-darwin" />
+    <TerminalTarget Include="aarch64-apple-ios;aarch64-apple-ios-sim" />
+    <TerminalTarget Include="aarch64-linux-android;x86_64-linux-android" Android="true" />
+    <TerminalTarget Include="x86_64-pc-windows-msvc" Archive="fuju_terminal.lib" />
+    <TerminalTarget Include="wasm32-unknown-emscripten" Archive="fuju_terminal.a" />
+    <TerminalTarget Update="@(TerminalTarget)">
+      <Archive Condition="'%(Archive)' == ''">libfuju_terminal.a</Archive>
+      <PackagePath>out/%(Identity)/</PackagePath>
+    </TerminalTarget>
+
+    <TerminalFile Include="@(TerminalTarget->'../../native/out/%(Identity)/%(Archive)')" />
+    <TerminalFile Include="@(TerminalTarget->'../../native/out/%(Identity)/linker-args.txt')" />
+    <TerminalFile Include="@(TerminalTarget->WithMetadataValue('Android', 'true')->'../../native/out/%(Identity)/libfuju_terminal.so')" />
+    <None Include="@(TerminalFile->Exists())" Pack="true" Visible="false" />
+  </ItemGroup>
+
+  <Target Name="CheckTerminalArchives" BeforeTargets="GenerateNuspec"
+          Condition="'$(RequireAllTerminalTargets)' == 'true' or '$(PackageVersion)' != '$(FujuTerminalVersionPrefix)-dev'">
+    <Error Condition="!Exists('%(TerminalFile.Identity)')" Text="Missing native package file %(TerminalFile.Identity)" />
+  </Target>
 
 </Project>

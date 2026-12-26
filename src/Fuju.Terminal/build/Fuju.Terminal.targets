@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <FujuTerminalNativeDir Condition="'$(FujuTerminalNativeDir)' == ''">$(MSBuildThisFileDirectory)../out</FujuTerminalNativeDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <FujuNativeArchive Include="fuju_terminal" Root="$(FujuTerminalNativeDir)" WindowsExportPrefixes="fuju_vt_" />
+  </ItemGroup>
+</Project>
