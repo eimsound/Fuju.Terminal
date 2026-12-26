@@ -21,7 +21,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     });
     private readonly Task _executor, _writer, _reader;
     private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private int _disposed;
+    private volatile int _disposed;
     private Size _size;
 
     internal readonly struct Size(int columns, int rows, int cellWidth, int cellHeight)
@@ -41,7 +41,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         }
     }
 
-    private sealed record Job(Func<Output?> Run, CancellationToken Token)
+    private sealed record Job(Func<Output?> Run, CancellationToken Token, bool Paged)
     {
         internal readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
@@ -53,19 +53,22 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
 
     /// <summary>Start reading from a transport. The session assumes ownership on successful construction.</summary>
     public TerminalSession(ITerminalTransport? transport, TerminalSessionOptions? options = null)
+        : this(transport, options ?? new(), null) { }
+
+    private TerminalSession(ITerminalTransport? transport, TerminalSessionOptions options, Size? initial)
     {
-        _options = options ?? new();
-        _size = new(_options.Columns, _options.Rows, _options.CellWidth, _options.CellHeight);
+        _options = options;
+        _size = initial ?? new(_options.Columns, _options.Rows, _options.CellWidth, _options.CellHeight);
         _size.Validate();
         _transport = transport;
-#pragma warning disable FUJU0205 // The engine callback has a fixed EngineEvent parameter.
         _engine = new(_size.Columns, _size.Rows, _size.CellWidth, _size.CellHeight,
             _options.HistoryLines, _options.HistoryBytes, _options.ImageBytes, Effect);
-#pragma warning restore FUJU0205
         _running = transport != null;
+        if (transport is LocalPty { ShellIntegrationState: ShellIntegrationState.Injected })
+            _confidence = ShellIntegrationConfidence.Injected;
         _executor = Start(ExecuteAsync);
         _writer = Start(WriteAsync);
-        _reader = transport == null ? Task.CompletedTask : Start(ReadAsync);
+        _reader = transport == null ? Task.CompletedTask : Start(PumpAsync);
     }
 
     private static Task Start(Func<Task> run) => OperatingSystem.IsBrowser() ? YieldAsync(run) : Task.Run(run);
@@ -77,7 +80,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     }
 
     /// <summary>Whether program input is accepted.</summary>
-    public bool CanWrite => _running && _transport != null && _disposed == 0;
+    public bool CanWrite => _running && _transport is not StreamTransport { Writable: false } && _disposed == 0;
 
     /// <summary>Completes after output has been drained and exit observed. Faults on read failure.</summary>
     public Task Completion => _reader;
@@ -96,9 +99,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
             var chunk = data[..Math.Min(data.Length, 16384)];
             await QueueAsync(() =>
             {
-                _engine.Write(chunk.Span);
-                _unread = !_focused;
-                Invalidate();
+                Feed(chunk.Span);
                 return null;
             }, cancellationToken).ConfigureAwait(false);
             data = data[chunk.Length..];
@@ -132,11 +133,11 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         return new(encode());
     }, token);
 
-    private async Task QueueAsync(Func<Output?> run, CancellationToken token)
+    private async Task QueueAsync(Func<Output?> run, CancellationToken token, bool paged = false)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         token.ThrowIfCancellationRequested();
-        var job = new Job(run, token);
+        var job = new Job(run, token, paged);
         try
         {
             await _jobs.Writer.WriteAsync(job, token).ConfigureAwait(false);
@@ -157,8 +158,19 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
                 _stop.Token.ThrowIfCancellationRequested();
                 job.Token.ThrowIfCancellationRequested();
                 Output? output;
-                lock (_gate)
+                _replies.Clear();
+                if (job.Paged)
                     output = job.Run();
+                else
+                {
+                    lock (_gate)
+                    {
+                        output = job.Run();
+                        Publish();
+                    }
+                }
+                if (_replies.WrittenCount != 0)
+                    await _output.Writer.WriteAsync(new(_replies.WrittenSpan.ToArray()), _stop.Token).ConfigureAwait(false);
                 if (output is { Data.Length: not 0 } or { Data: null })
                     await _output.Writer.WriteAsync(output with { Job = job }, _stop.Token).ConfigureAwait(false);
                 else
@@ -196,7 +208,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         }
     }
 
-    private async Task ReadAsync()
+    private async Task PumpAsync()
     {
         var buffer = new byte[16384];
         try
@@ -204,14 +216,23 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
             int count;
             while ((count = await _transport!.ReadAsync(buffer, _stop.Token).ConfigureAwait(false)) != 0)
                 await FeedAsync(buffer.AsMemory(0, count), _stop.Token).ConfigureAwait(false);
-            _exitCode = await _transport.ExitCode.WaitAsync(_stop.Token).ConfigureAwait(false);
+            int code = await _transport.ExitCode.WaitAsync(_stop.Token).ConfigureAwait(false);
+            lock (_gate)
+                _exitCode = code;
         }
         catch (Exception) when (_disposed != 0) { }
         finally
         {
-            _running = false;
             lock (_gate)
+            {
+                _running = false;
+                _nextPrompt?.TrySetException(new EndOfStreamException());
+                _nextPrompt = null;
+                FinishCommand(null);
+                _dirty = true;
+                Publish();
                 Invalidate();
+            }
         }
     }
 
@@ -245,7 +266,16 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
             {
                 await Task.WhenAll(_executor, _writer, _reader).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 lock (_gate)
+                {
+                    _nextPrompt?.TrySetCanceled();
+                    _clipboard = null;
+                    _unknown.Writer.TryComplete();
+                    _writes.Writer.TryComplete();
+                    _views.Clear();
                     _engine.Dispose();
+                    _dirty = true;
+                    Publish();
+                }
                 _stop.Dispose();
             }
             _closed.TrySetResult();

@@ -50,6 +50,8 @@ public sealed partial class TerminalSession
         if (_focused == focused)
             return null;
         _focused = focused;
+        if (focused)
+            SetUnread(false);
         return CanWrite ? new(_engine.EncodeFocus(focused).ToArray()) : null;
     }
 

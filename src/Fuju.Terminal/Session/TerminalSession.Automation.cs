@@ -1,0 +1,186 @@
+using System.Text;
+
+namespace Fuju.Terminal;
+
+/// <summary>Portable text grid replay. Feed Vt to an empty grid of the same size.
+/// Version 1 reproduces text, resolved SGR styles, soft wraps and cursor position.
+/// Images, links, application modes and shell metadata are excluded.</summary>
+public sealed record TerminalSnapshot(int Version, int Columns, int Rows, int HistoryRows,
+    TerminalPoint Cursor, string Text, string Vt);
+
+public sealed partial class TerminalSession
+{
+    /// <summary>Read plain text, optionally joining soft wraps and including retained history.</summary>
+    public async Task<string> ReadAsync(bool includeHistory = false, bool unwrap = true,
+        CancellationToken cancellationToken = default)
+    {
+        string result = "";
+        await QueueAsync(() =>
+        {
+            result = _engine.ScreenText(includeHistory, unwrap);
+            return null;
+        }, cancellationToken).ConfigureAwait(false);
+        return result;
+    }
+
+    /// <summary>Read an inclusive range of the retained grid. Row zero is the oldest retained row.</summary>
+    public async Task<string> ReadAsync(TerminalSelection selection, bool unwrap = true,
+        CancellationToken cancellationToken = default)
+    {
+        string result = "";
+        await QueueAsync(() =>
+        {
+            int last = Inspect(0).History + _size.Rows - 1;
+            ValidatePoint(selection.Start, last);
+            ValidatePoint(selection.End, last);
+            result = Select(selection, unwrap);
+            return null;
+        }, cancellationToken).ConfigureAwait(false);
+        return result;
+    }
+
+    private string Select(TerminalSelection s, bool unwrap) =>
+        _engine.SelectText(s.Start.Column, s.Start.Row, s.End.Column, s.End.Row, s.Rectangle, unwrap);
+
+    private void ValidatePoint(TerminalPoint point, int last)
+    {
+        if ((uint)point.Column >= _size.Columns || (uint)point.Row > last)
+            throw new ArgumentOutOfRangeException(nameof(point));
+    }
+
+    /// <summary>Find non-overlapping matches. Results are UTF-16 offsets into unwrapped ReadAsync text.</summary>
+    public async Task<IReadOnlyList<int>> SearchAsync(string text, bool includeHistory = true,
+        bool ignoreCase = false, int maxResults = 1000, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(text);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResults);
+        string source = await ReadAsync(includeHistory, true, cancellationToken).ConfigureAwait(false);
+        var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        List<int> hits = [];
+        int index = 0;
+        while (hits.Count < maxResults && (index = source.IndexOf(text, index, comparison)) >= 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            hits.Add(index);
+            index += text.Length;
+        }
+        return hits;
+    }
+
+    /// <summary>Take a consistent portable snapshot. Replays over 32 million UTF-16 units are rejected.</summary>
+    public async Task<TerminalSnapshot> SnapshotAsync(bool includeHistory = false,
+        CancellationToken cancellationToken = default)
+    {
+        TerminalSnapshot? result = null;
+        await QueueAsync(() =>
+        {
+            result = Snapshot(includeHistory, cancellationToken);
+            return null;
+        }, cancellationToken, paged: true).ConfigureAwait(false);
+        return result!;
+    }
+
+    // No other executor job can mutate the terminal. Release the engine lock
+    // between captures so views can keep painting during a long replay export.
+    private TerminalSnapshot Snapshot(bool includeHistory, CancellationToken token)
+    {
+        var frame = new EngineFrame();
+        var vt = new StringBuilder("\e[0m");
+        string text;
+        lock (_gate)
+        {
+            text = _engine.ScreenText(includeHistory);
+            _engine.Capture(frame, 0, (ulong)Environment.TickCount64, true);
+        }
+        var cursor = frame.Cursor;
+        int history = includeHistory ? frame.History : 0;
+        int total = history + _size.Rows;
+        EngineCell pen = default;
+        for (int row = 0; row < total;)
+        {
+            token.ThrowIfCancellationRequested();
+            _stop.Token.ThrowIfCancellationRequested();
+            int offset = Math.Max(0, history - row);
+            if (history > 0)
+                lock (_gate)
+                    _engine.Capture(frame, offset, (ulong)Environment.TickCount64, true);
+            for (int i = row - history + offset; i < frame.Rows.Length; i++, row++)
+            {
+                var line = frame.Rows[i];
+                AppendLine(vt, line, ref pen);
+                if (!line.Wrap && row + 1 < total)
+                    vt.Append("\r\n");
+                if (vt.Length > 32_000_000)
+                    throw new InvalidOperationException("The VT replay exceeds the snapshot limit.");
+            }
+        }
+        vt.Append($"\e[0m\e[{cursor.Y + 1};{cursor.X + 1}H");
+        if (!cursor.Visible)
+            vt.Append("\e[?25l");
+        return new(1, _size.Columns, _size.Rows, history, new(cursor.X, history + cursor.Y), text, vt.ToString());
+    }
+
+    private static void AppendLine(StringBuilder vt, EngineRow row, ref EngineCell pen)
+    {
+        var cells = row.Cells;
+        int count = cells.Length;
+        while (!row.Wrap && count > 0 && cells[count - 1].Scalar == 0 &&
+            cells[count - 1].Background == 0 && cells[count - 1].Style == 0 && cells[count - 1].Underline == 0)
+            count--;
+        for (int x = 0; x < count; x++)
+        {
+            ref readonly var cell = ref cells[x];
+            if (cell.Width is EngineWidth.SpacerTail or EngineWidth.SpacerHead)
+                continue;
+            if (pen.Style != cell.Style || pen.Underline != cell.Underline ||
+                pen.Foreground != cell.Foreground || pen.Background != cell.Background ||
+                pen.UnderlineColor != cell.UnderlineColor)
+            {
+                AppendStyle(vt, cell);
+                pen = cell;
+            }
+            if (cell.IsImagePlaceholder || cell.Scalar == 0)
+                vt.Append(' ');
+            else if (cell.Count == 0)
+                AppendScalar(vt, cell.Scalar);
+            else
+                foreach (uint scalar in row.Grapheme(x))
+                    AppendScalar(vt, scalar);
+        }
+    }
+
+    private static void AppendScalar(StringBuilder vt, uint scalar)
+    {
+        if (scalar < 32 || scalar is >= 127 and < 160)
+            vt.Append(' ');
+        else if (scalar < 65536)
+            vt.Append((char)scalar);
+        else
+            vt.Append(char.ConvertFromUtf32((int)scalar));
+    }
+
+    private static void AppendStyle(StringBuilder vt, in EngineCell cell)
+    {
+        vt.Append("\e[0");
+        var style = cell.Style;
+        if ((style & EngineStyle.Bold) != 0) vt.Append(";1");
+        if ((style & EngineStyle.Faint) != 0) vt.Append(";2");
+        if ((style & EngineStyle.Italic) != 0) vt.Append(";3");
+        if ((style & EngineStyle.Blink) != 0) vt.Append(";5");
+        if ((style & EngineStyle.Inverse) != 0) vt.Append(";7");
+        if ((style & EngineStyle.Invisible) != 0) vt.Append(";8");
+        if ((style & EngineStyle.Strikethrough) != 0) vt.Append(";9");
+        if ((style & EngineStyle.Overline) != 0) vt.Append(";53");
+        if (cell.Underline != 0) vt.Append(";4:").Append((int)cell.Underline);
+        Color(vt, 38, cell.Foreground);
+        Color(vt, 48, cell.Background);
+        Color(vt, 58, cell.UnderlineColor);
+        vt.Append('m');
+
+        static void Color(StringBuilder vt, int channel, uint argb)
+        {
+            if (argb != 0)
+                vt.Append($";{channel};2;{argb >> 16 & 255};{argb >> 8 & 255};{argb & 255}");
+        }
+    }
+}
