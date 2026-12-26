@@ -1,0 +1,12 @@
+<Project Sdk="Fuju.Sdk">
+
+  <PropertyGroup>
+    <FujuAppName>Terminal Sample</FujuAppName>
+    <FujuBundleIdentifier>com.eimsound.terminalsample</FujuBundleIdentifier>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Fuju.Terminal/Fuju.Terminal.csproj" />
+  </ItemGroup>
+
+</Project>

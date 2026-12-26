@@ -1,6 +1,168 @@
 # Fuju.Terminal
 
-A terminal control project for [Fuju](https://github.com/eimsound/Fuju).
+A terminal control for [Fuju](https://github.com/eimsound/Fuju). A `TerminalSession` owns the terminal grid,
+scrollback and optional connection to a program. A `TerminalNode` displays it. You can feed output without a
+process, run a local shell, or connect a stream or transport your application supplies.
+
+## Use the package
+
+From a .NET 11 application that uses `Fuju.Sdk`, add a compatible version of the terminal package.
+
+```sh
+dotnet package add Fuju.Terminal --prerelease
+```
+
+Import the factories in your window or component.
+
+```csharp
+using Fuju;
+using Fuju.Terminal;
+using static Fuju.UI;
+using static Fuju.Terminal.TerminalUI;
+```
+
+### Display logs
+
+Create the session once in the host. Return a fresh view from the window's content factory and pass incoming
+UTF-8 bytes to the session. For example, these members of an `App` display a read-only log.
+
+```csharp
+private readonly TerminalSession _log = new(new TerminalSessionOptions { HistoryLines = 2000 });
+
+protected override Window MainWindow() =>
+    Window("Build log", () => Terminal(_log).ReadOnly().AccessibleName("Build log"));
+
+protected override void OnStarted() => Ending += _log.Dispose;
+
+public Task AppendAsync(ReadOnlyMemory<byte> bytes, CancellationToken token) =>
+    _log.FeedAsync(bytes, token);
+```
+
+`FeedAsync` accepts strings too. Try `await _log.FeedAsync("\e[32mPassed\e[0m\r\n");`. Use CRLF to start
+the next line at column zero. The terminal interprets escape sequences even in read-only views. Strip control
+sequences first if the display must show literal log text.
+
+Await each feed before reusing its buffer. Await sends for backpressure too. Cancellation can leave a prefix
+processed. The default history budgets are 10,000 rows and 64 MiB. The engine evicts whole pages, so the
+retained row count can exceed the row budget.
+
+### Run a local shell
+
+All sessions require the native terminal engine. Local process support also requires a Unix pseudoterminal
+(PTY) on Linux or macOS, or a Windows pseudoconsole. Check `LocalPty.IsSupported` before offering a shell.
+A launch can still fail, for example if the executable is missing. The
+[desktop sample](https://github.com/eimsound/Fuju.Terminal/tree/main/samples/TerminalSample) keeps its
+log available when the PTY is unavailable or the shell fails to start.
+
+```csharp
+static TerminalSession? OpenShell(string directory) =>
+    LocalPty.IsSupported
+        ? TerminalSession.StartLocal(new LocalPtyOptions { WorkingDirectory = directory })
+        : null;
+```
+
+Return `Terminal(shell)` from the window when the session is available. The view forwards input and reports
+its measured size. Use `Text(() => $"{shell.Columns} × {shell.Rows}")` to show the grid size alongside it.
+The default shell comes from `SHELL` or `/bin/sh` on Unix and `ComSpec` or `cmd.exe` on Windows. To launch
+another program set `FileName` and pass each argument separately in `Arguments`. The child inherits the host
+environment. Set an entry in `LocalPtyOptions.Environment` to null to remove it.
+
+Use Shift+Page Up and Shift+Page Down to scroll. Hold Shift while selecting text when the program tracks
+the mouse. Copy and paste use Ctrl+Shift+C and Ctrl+Shift+V, or Command+C and Command+V on macOS.
+`ReadOnly()` keeps selection, scrolling and copying available while blocking input from that view.
+Use `TerminalTheme` tokens to customise the default colours and the 16 ANSI palette entries.
+
+### Connect a stream or remote program
+
+For an existing connection, pass a readable stream. A writable duplex stream also receives input unless
+you specify `readOnly: true`. This example borrows a stream and reads the final screen after EOF.
+
+```csharp
+static async Task<string> ReadLogAsync(Stream source, CancellationToken token)
+{
+    await using var session = TerminalSession.FromStream(source, readOnly: true, leaveOpen: true);
+    await session.Completion.WaitAsync(token);
+    return await session.ReadAsync(includeHistory: true, cancellationToken: token);
+}
+```
+
+A stream has no resize channel and reports status zero at EOF. For remote resize or exit status, implement
+`ITerminalTransport` and pass it to `new TerminalSession(transport)`. Your application establishes and
+authenticates the connection. Read output to EOF even after the peer exits, write each buffer in full, forward
+`ResizeAsync` and expose the peer's status through `ExitCode`. Duplex connections must support concurrent
+reads and writes. Cancellation or disposal should unblock I/O. A borrowed stream that ignores cancellation
+can still have a pending operation after shutdown.
+
+### Automate a session
+
+A session works without a window. Use `SendTextAsync` for literal input, `SendKeyAsync` for a physical key
+and `PasteAsync` for the program's paste mode. Check `CanWrite` before offering input. A text send or paste
+accepts up to 1 MiB of UTF-8. To wait for a command, use a shell that emits OSC 133 prompt and command
+markers. This example assumes Bash is installed at `/bin/bash` and local PTYs are available.
+
+```csharp
+static async Task<TerminalCommand?> PrintDirectoryAsync()
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var token = timeout.Token;
+    await using var shell = TerminalSession.StartLocal(new LocalPtyOptions { FileName = "/bin/bash" });
+    long prompt = await shell.WaitForPromptAsync(cancellationToken: token);
+    await shell.SendTextAsync("pwd\r", token);
+    await shell.WaitForPromptAsync(prompt, token);
+    return shell.Commands.LastOrDefault();
+}
+```
+
+The prompt count prevents the second wait from accepting the first prompt. Automatic shell integration
+tries startup hooks for known interactive shells. Set `ShellIntegration` to `ShellIntegrationMode.Off` to
+leave startup alone. Even when hooks are installed, the shell can override them. Keep a timeout and check
+`IntegrationConfidence` for observed markers. Command output covers retained rendered text up to the cursor,
+limited to the last 65,536 UTF-16 units. Check `Truncated` and allow for a missing exit code.
+
+`ReadAsync` reads the rendered grid. `SearchAsync` returns UTF-16 offsets in unwrapped text. Overwrites and
+full-screen redraws can erase earlier output. For replay, check that `SnapshotAsync` returned version 1,
+create an empty session with the recorded dimensions and enough history, then feed its `Vt` string.
+Replay preserves text, SGR styles, wraps and cursor placement. It omits images, links, modes and custom
+palettes. Treat snapshots and command history as sensitive data.
+
+### Share a session between views
+
+```csharp
+static Node Split(TerminalSession session) =>
+    Row(
+        Terminal(session).AccessibleName("Console").Grow(),
+        Terminal(session).ReadOnly().AccessibleName("History").Grow()
+    ).Gap(8);
+```
+
+Each view has its own selection, search and scroll position. Call `Search` again to advance, or
+`ScrollToBottom()` to follow output. All views share one grid. Set `TerminalSessionOptions.ResizePolicy`
+when creating the session.
+
+| Policy | How the session chooses the grid |
+| --- | --- |
+| `Primary` (default) | The first measured view in mount order sets the size. |
+| `Smallest` | The smallest measured width and height win independently. |
+| `Manual` | The host calls `session.ResizeAsync`. |
+
+Mounting a view attaches it. Unmounting releases that attachment. With no measured views, the grid keeps
+its size and the session continues running. Keep sessions in the host for as long as their output or
+processes are needed. The application decides which sessions to show in tabs, panes or windows.
+
+### Shutdown and permissions
+
+- For a connected session, await `Completion` to drain remaining output and observe read failures. Inspect
+  `ExitCode` and the final grid before disposal. A feed-only session has no reader to wait for.
+- `Dispose()` requests shutdown. Await `DisposeAsync()` when teardown must finish before proceeding. The
+  session owns its transport and closes its stream unless you set `leaveOpen: true`. Disposing a local PTY
+  terminates a running child.
+- Query replies are off by default. Enable `AllowQueries` only for a peer that should receive them. Treat
+  titles, working directories, notifications and links as untrusted program output. The view passes links
+  to `OnHyperlinkRequested` for the host to validate and confirm.
+- User copy and paste are separate from program clipboard requests. Program reads require an explicit
+  `SetClipboardReadSnapshot` value. Revoke it with null. To handle program writes, opt into
+  `AllowClipboardWrite` and consume `ReadClipboardWritesAsync`. The host decides whether to apply them.
+  Use `ReserveKey` to leave paste shortcuts to the host if it needs to confirm a paste first.
 
 ## Build
 
@@ -11,8 +173,17 @@ dotnet restore Fuju.Terminal.slnx
 dotnet build Fuju.Terminal.slnx -c Release --no-restore
 ```
 
-The solution builds the library and its MSTest project under `artifacts/`. Both use Fuju packages from nuget.org
+The solution builds the library, its MSTest project and the sample under `artifacts/`. All use Fuju packages from nuget.org
 at the version of `Fuju.Sdk` in `global.json`. No separate Fuju checkout is required.
+
+## Run the sample
+
+```sh
+dotnet run --project samples/TerminalSample -c Release --no-build
+```
+
+The sample starts your local shell when available. Resize the window and choose **Log grid size** to feed
+coloured UTF-8 output into the read-only view. Enter `exit` in the shell to see its final status and output.
 
 ## Licence
 
