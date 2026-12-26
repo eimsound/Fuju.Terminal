@@ -123,6 +123,7 @@ public sealed class ShellIntegrationTests
                 await terminal.WriteAsync("\r"u8.ToArray(), token);
                 await output.UntilAsync("\u001b]133;B", next);
                 Assert.IsFalse(output.Text.Contains("\u001b]133;C", StringComparison.Ordinal));
+                Assert.IsFalse(output.Text.Contains("\u001b]133;D", StringComparison.Ordinal));
             }
             if (shell == "pwsh")
             {

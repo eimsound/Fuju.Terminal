@@ -39,8 +39,7 @@ internal sealed class ShellIntegration : IDisposable
                         string restore = env.TryGetValue("ZDOTDIR", out string? original)
                             ? "export ZDOTDIR='" + original.Replace("'", "'\\''") + "'"
                             : "unset ZDOTDIR";
-                        Write(".zshenv", "__term_dir=$ZDOTDIR\n" + restore + "\n" + ZshEnv);
-                        Write(".zshrc", Zsh);
+                        Write(".zshenv", restore + "\n" + Zsh);
                         env["ZDOTDIR"] = _directory!.FullName;
                         return args;
                     case "fish" when !OperatingSystem.IsWindows():
@@ -103,12 +102,10 @@ internal sealed class ShellIntegration : IDisposable
         """ + "\n" + ReportDirectory + "\n" + """
         __term_before_prompt() {
             local result=$?
-            if [[ ${__term_ready-} ]]; then
-                unset __term_ready
-            elif [[ ${__term_started-} ]]; then
+            if [[ ${__term_running-} ]]; then
                 printf '\033]133;D;%d\007' "$result"
             fi
-            __term_started=1
+            unset __term_ready __term_running
             return "$result"
         }
         __term_prompt() {
@@ -119,11 +116,14 @@ internal sealed class ShellIntegration : IDisposable
         }
         __term_arm=''
         if (( BASH_VERSINFO[0] > 4 || BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4 )); then
-            PS0+='\e]133;C\a'
+            # PS0 is expanded only before a command, including on Bash 4.4.
+            # An empty substring lets the arithmetic update run in this shell.
+            PS0+='\e]133;C\a${__term_arm:0:$((__term_running=1,0))}'
         elif [[ -z $(trap -p DEBUG) ]]; then
             __term_debug() {
                 if [[ ${__term_ready-} && $BASH_COMMAND != __term_before_prompt ]]; then
                     unset __term_ready
+                    __term_running=1
                     printf '\033]133;C\007'
                 fi
             }
@@ -135,34 +135,31 @@ internal sealed class ShellIntegration : IDisposable
         else
             PROMPT_COMMAND=$'__term_before_prompt\n'"${PROMPT_COMMAND-}"$'\n__term_prompt'"$__term_arm"
         fi
-        unset __term_arm
+        __term_arm=''
         """;
 
-    // Install the prompt hooks after .zshrc, including when .zshenv moves it.
-    private const string ZshEnv = """
-        if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then source "${ZDOTDIR-$HOME}/.zshenv"; fi
-        if [[ -o interactive && -o rcs ]]; then
-            if (( ${+ZDOTDIR} )); then __term_zdotdir=$ZDOTDIR; fi
-            ZDOTDIR=$__term_dir
-        fi
-        unset __term_dir
-        """;
-
+    // Restore ZDOTDIR before the real .zshenv and leave startup to zsh.
+    // In particular the system zshrc must see the user's configuration.
     private const string Zsh = """
-        if (( ${+__term_zdotdir} )); then
-            ZDOTDIR=$__term_zdotdir
-            unset __term_zdotdir
-        else
-            unset ZDOTDIR
-        fi
-        if [[ -r ${ZDOTDIR-$HOME}/.zshrc ]]; then source "${ZDOTDIR-$HOME}/.zshrc"; fi
+        if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then source "${ZDOTDIR-$HOME}/.zshenv"; fi
+        [[ -o interactive && -o rcs ]] || return
         """ + "\n" + ReportDirectory + "\n" + """
+        __term_line_init() { printf '\033]133;B\007'; }
         __term_precmd() {
             local result=$?
             if [[ ${__term_running-} ]]; then printf '\033]133;D;%d\007' "$result"; fi
             unset __term_running
             __term_cwd
             printf '\033]133;A\007'
+            # Install after user startup so dynamic prompts can still replace PS1.
+            if [[ -o zle ]]; then
+                if [[ ${__term_zle-} ]]; then return; fi
+                if zmodload zsh/zle && autoload -Uz +X add-zle-hook-widget 2>/dev/null &&
+                    add-zle-hook-widget line-init __term_line_init; then
+                    typeset -g __term_zle=1
+                    return
+                fi
+            fi
             local end=$'%{\033]133;B\007%}'
             [[ $PS1 == *"$end" ]] || PS1+="$end"
         }
