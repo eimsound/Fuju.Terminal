@@ -20,13 +20,6 @@ public static class TerminalTheme
     /// <summary>Search result tint.</summary>
     public static readonly ColorToken Search = ColorToken.DefineAlias(ThemeColors.Caution);
 
-    // Preserve application palette changes by comparing indexed colours with their engine defaults.
-    internal static ReadOnlySpan<uint> Defaults =>
-    [
-        0xFF1D1F21, 0xFFCC6666, 0xFFB5BD68, 0xFFF0C674, 0xFF81A2BE, 0xFFB294BB, 0xFF8ABEB7, 0xFFC5C8C6,
-        0xFF666666, 0xFFD54E53, 0xFFB9CA4A, 0xFFE7C547, 0xFF7AA6DA, 0xFFC397D8, 0xFF70C0B1, 0xFFEAEAEA
-    ];
-
     private static readonly ColorToken[] s_ansi = CreatePalette();
 
     /// <summary>Colour token for an ANSI index from 0 to 15, with bright colours starting at 8.</summary>
@@ -43,9 +36,14 @@ public static class TerminalTheme
             0x131619, 0xA33037, 0x47652C, 0x865600, 0x225789, 0x72357A, 0x006762, 0xA9ADB0,
             0x555B60, 0xC03B40, 0x51831C, 0xA06A00, 0x206AC5, 0x974BA1, 0x007E80, 0xE9E9E9
         ];
+        ReadOnlySpan<uint> dark =
+        [
+            0x1D1F21, 0xCC6666, 0xB5BD68, 0xF0C674, 0x81A2BE, 0xB294BB, 0x8ABEB7, 0xC5C8C6,
+            0x666666, 0xD54E53, 0xB9CA4A, 0xE7C547, 0x7AA6DA, 0xC397D8, 0x70C0B1, 0xEAEAEA
+        ];
         var tokens = new ColorToken[16];
         for (int i = 0; i < tokens.Length; i++)
-            tokens[i] = ColorToken.Define(Color.Hex(light[i]), Color.Argb(Defaults[i]), HighContrastRole.WindowText);
+            tokens[i] = ColorToken.Define(Color.Hex(light[i]), Color.Hex(dark[i]), HighContrastRole.WindowText);
         return tokens;
     }
 }

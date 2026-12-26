@@ -47,7 +47,7 @@ internal sealed class TerminalSymbols
                 _path.CubicTo(end, 0, end, height, start, height);
             else
             {
-                bool top = scalar is 0xE0BA or 0xE0BB or 0xE0BC or 0xE0BD;
+                bool top = scalar >= 0xE0BC;
                 _path.Clear().MoveTo(start, top ? height : 0).LineTo(end, top ? 0 : height);
                 if ((scalar & 1) == 0)
                     _path.LineTo(start, top ? 0 : height);

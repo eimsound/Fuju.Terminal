@@ -80,13 +80,26 @@ public sealed partial class TerminalNode : ITextInputTarget
         _imeX = _imeWidth = 0;
     }
 
+    private const KeyModifiers ControlAlt = KeyModifiers.Control | KeyModifiers.Alt;
+
+    // AltGr may arrive as Ctrl+Alt followed by committed text. Only fall
+    // back to the physical chord if the input method never claimed it.
+    private void FlushPendingKey()
+    {
+        var key = _pendingKey;
+        _pendingKey = null;
+        if (key is { } pending && (pending.Modifiers & ControlAlt) == ControlAlt &&
+            _ime == CompositionState.None && CanWrite)
+            SendKey(pending, char.ConvertFromUtf32(pending.Key.CodePoint));
+    }
+
     private void KeyDown(KeyEventArgs args)
     {
-        _pendingKey = null;
+        FlushPendingKey();
         if (_reserve?.Invoke(args.Event) == true || _ime != CompositionState.None ||
             args.Key.Named is NamedKey.Dead or NamedKey.Process)
             return;
-        var mods = args.Modifiers & (KeyModifiers)15;
+        var mods = args.Modifiers & (ControlAlt | KeyModifiers.Shift | KeyModifiers.Meta);
         if (Shortcut(args.Key, mods))
         {
             args.Handled = true;
@@ -98,7 +111,7 @@ public sealed partial class TerminalNode : ITextInputTarget
         // Printable keys belong to the input method until the platform commits
         // text. Keep the physical key so Kitty can still encode that commit.
         if (args.Key.IsCharacter && ((mods & ~KeyModifiers.Shift) == 0 ||
-            (mods & (KeyModifiers.Control | KeyModifiers.Alt)) == (KeyModifiers.Control | KeyModifiers.Alt) ||
+            (mods & ControlAlt) == ControlAlt ||
             (args.EditingConvention == TextEditingConvention.Mac && (mods & ~KeyModifiers.Shift) == KeyModifiers.Alt)))
         {
             _pendingKey = args.Event;
@@ -144,7 +157,7 @@ public sealed partial class TerminalNode : ITextInputTarget
         {
             Selection = null;
             Search("");
-            return true;
+            return !CanWrite;
         }
         return false;
     }
@@ -168,7 +181,10 @@ public sealed partial class TerminalNode : ITextInputTarget
     {
         BeginInput();
         _sentKeys.Add(key.Code);
-        Observe(Session.KeyAsync(key.Code, key.Modifiers, text,
+        // Ghostty still applies the legacy Ctrl translation to committed
+        // AltGr text even with the consumed flags (for example @ becomes NUL).
+        var modifiers = (consumed & ControlAlt) == ControlAlt ? key.Modifiers & ~ControlAlt : key.Modifiers;
+        Observe(Session.KeyAsync(key.Code, modifiers, text,
             key.IsRepeat ? EngineKeyAction.Repeat : EngineKeyAction.Press, Unshifted(key), consumed, false));
     }
 
@@ -178,7 +194,7 @@ public sealed partial class TerminalNode : ITextInputTarget
     private void KeyUp(KeyEventArgs args)
     {
         if (_pendingKey?.Code == args.Code)
-            _pendingKey = null;
+            FlushPendingKey();
         if (!_sentKeys.Remove(args.Code) || !CanWrite)
             return;
         Observe(Session.KeyAsync(args.Code, args.Modifiers, "", EngineKeyAction.Release, Unshifted(args.Event), default, false));

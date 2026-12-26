@@ -16,6 +16,65 @@ public sealed class TerminalNodeTests
         new() { ResizePolicy = TerminalResizePolicy.Manual, Columns = 16, Rows = rows };
 
     [TestMethod]
+    public async Task ApplicationColorsOverrideThePaintedThemeUntilReset()
+    {
+        var connection = new Connection();
+        await using var session = new TerminalSession(connection, new() { AllowQueries = true });
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session).Theme(TerminalPalette.CatppuccinLatte.Apply),
+            new TestOptions { PaintsIntoSink = true });
+        ui.Await(session.FeedAsync("\e]11;?\a\e[?996n"));
+        ui.Await(session.SendTextAsync("!"));
+        StringAssert.Contains(connection.Input, "rgb:efef/f1f1/f5f5");
+        StringAssert.Contains(connection.Input, "\e[?997;2n");
+
+        using var view = session.Attach(() => { });
+        ui.Await(session.FeedAsync("\e]10;#ffffff\a\e]11;#000000\a\e]4;1;#cc6666\a"));
+        Assert.IsTrue(view.Capture());
+        Assert.IsTrue(view.Frame.ForegroundOverride && view.Frame.BackgroundOverride);
+        Assert.AreEqual(2u, view.Frame.PaletteOverrides);
+        ui.Await(session.FeedAsync("\e]110\a\e]111\a\e]104;1\a"));
+        Assert.IsTrue(view.Capture());
+        Assert.IsFalse(view.Frame.ForegroundOverride || view.Frame.BackgroundOverride);
+        Assert.AreEqual(0u, view.Frame.PaletteOverrides);
+    }
+
+    [TestMethod]
+    public async Task OnlyUncommittedControlAltChordsFallBackToPhysicalInput()
+    {
+        var connection = new Connection();
+        await using var session = new TerminalSession(connection, FixedGrid());
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session).TestId("terminal"));
+        ui.Focus("terminal");
+        const KeyModifiers mods = KeyModifiers.Control | KeyModifiers.Alt;
+        ui.Press('f', mods);
+        ui.Window.KeyDown('q', mods);
+        ui.Window.Type("@");
+        ui.Window.KeyUp('q', mods);
+        var terminal = ui.Find<TerminalNode>();
+        terminal.Selection = new(new(0, 0), new(1, 0));
+        ui.Press(Key.Escape);
+        ui.Await(session.SendTextAsync("!"));
+        Assert.IsNull(terminal.Selection);
+        Assert.AreEqual("\e\u0006@\e!", connection.Input);
+    }
+
+    [TestMethod]
+    public async Task AlternateScreenTemporarilyHidesThePrimarySelection()
+    {
+        await using var session = new TerminalSession(FixedGrid());
+        await session.FeedAsync("abc");
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session));
+        var node = ui.Find<TerminalNode>();
+        node.Selection = new(new(0, 0), new(1, 0));
+        ui.Await(session.FeedAsync("\e[?1049h"));
+        ui.RunUntil(() => node.Selection == null);
+        Assert.AreEqual("", node.SelectedText);
+        ui.Await(session.FeedAsync("\e[?1049l"));
+        ui.RunUntil(() => node.Selection != null);
+        Assert.AreEqual("ab", node.SelectedText);
+    }
+
+    [TestMethod]
     public async Task KittyLayersSurroundCellPaintAndPlaceholdersNeverReachTheShaper()
     {
         await using var session = new TerminalSession(FixedGrid());

@@ -86,8 +86,30 @@ public sealed partial class TerminalNode
     /// <inheritdoc/>
     protected override void PaintContent(PaintContext context)
     {
-        if (_view is { Frame.Background: not (0 or 0xFF000000) })
+        if (_view == null)
+            return;
+        if (_paintedTheme != context.Theme || _paintedForeground != context.Foreground)
+        {
+            _paintedTheme = context.Theme;
+            _paintedForeground = context.Foreground;
+            var bg = context.Theme.Get(TerminalTheme.Background);
+            Span<uint> palette = stackalloc uint[16];
+            for (int i = 0; i < palette.Length; i++)
+                palette[i] = Pack(context.Theme.Get(TerminalTheme.Ansi(i)));
+            _view.SetColors(Pack(context.Foreground), Pack(bg), Pack(context.Theme.Get(TerminalTheme.Cursor)),
+                bg.R * 0.2126f + bg.G * 0.7152f + bg.B * 0.0722f < 0.5f, palette);
+        }
+        if (Frame.BackgroundOverride)
             context.FillRect(new Rect(default, Bounds.Size), Color.Argb(Frame.Background));
+    }
+
+    private Theming.Theme? _paintedTheme;
+    private Color _paintedForeground;
+
+    private static uint Pack(Color color)
+    {
+        static uint Channel(float value) => (uint)Math.Clamp(MathF.Round(value * 255), 0, 255);
+        return 0xff000000u | (Channel(color.R) << 16) | (Channel(color.G) << 8) | Channel(color.B);
     }
 
     private void Refresh(int? offset = null)
@@ -95,12 +117,13 @@ public sealed partial class TerminalNode
         if (_view == null)
             return;
         var frame = Frame;
-        var previous = (frame.Foreground, frame.Background);
+        var previous = (frame.Foreground, frame.Background, frame.ForegroundOverride, frame.BackgroundOverride, frame.PaletteOverrides);
+        var viewport = (frame.Top, frame.Columns, frame.Rows.Length, frame.Alternate);
         if (!_view.Capture(offset))
             return; // Synchronized output keeps the entire previous frame intact.
 
-        if (_selection != null)
-            _selection = _view.Selection;
+        _selection = _view.Selection;
+        _match = _view.Match;
         if (_cellWidth != _view.CellWidth || _cellHeight != _view.CellHeight)
             foreach (var child in Children)
                 if (child is ImagePlane)
@@ -109,7 +132,7 @@ public sealed partial class TerminalNode
         _cellHeight = _view.CellHeight;
         _backgrounds.SetCount(frame.Rows.Length);
         _text.SetCount(frame.Rows.Length);
-        if (previous != (frame.Foreground, frame.Background))
+        if (previous != (frame.Foreground, frame.Background, frame.ForegroundOverride, frame.BackgroundOverride, frame.PaletteOverrides))
         {
             InvalidatePaint();
             foreach (var row in _backgrounds.Children)
@@ -126,6 +149,8 @@ public sealed partial class TerminalNode
             text.Dirty();
         }
         UpdateImages();
+        if (_accessible != null && viewport != (frame.Top, frame.Columns, frame.Rows.Length, frame.Alternate))
+            UpdateSemantics();
         UpdateTimers();
         _overlay.InvalidatePaint();
     }

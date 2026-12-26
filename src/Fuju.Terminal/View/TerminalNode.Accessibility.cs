@@ -67,7 +67,7 @@ public sealed partial class TerminalNode
 
     private sealed class ViewportText(TerminalNode owner) : SemanticText
     {
-        internal readonly ViewportSource Lines = new(owner.Frame);
+        internal readonly ViewportSource Lines = new(owner._view?.Frame);
         public override TextSource Source => Lines;
 
         protected override Rect LineBounds(int paragraph, int line) =>
@@ -88,7 +88,16 @@ public sealed partial class TerminalNode
         internal int Top { get; private set; }
         internal int Columns { get; private set; }
 
-        internal ViewportSource(EngineFrame frame) => Read(frame);
+        internal ViewportSource(EngineFrame? frame)
+        {
+            if (frame != null)
+                Read(frame);
+            else
+            {
+                _lines = [new()];
+                _starts = [0];
+            }
+        }
 
         internal void Read(EngineFrame frame)
         {

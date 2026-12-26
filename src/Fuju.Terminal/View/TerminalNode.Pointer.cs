@@ -7,7 +7,6 @@ namespace Fuju.Terminal;
 public sealed partial class TerminalNode
 {
     private uint _pointerId;
-    private TerminalPoint _anchor;
     private EngineButton _button;
     private bool _rectangle;
     private float _wheelX, _wheelY;
@@ -49,14 +48,17 @@ public sealed partial class TerminalNode
             {
                 PointerButton.Secondary => EngineButton.Right,
                 PointerButton.Middle => EngineButton.Middle,
-                _ => EngineButton.Left
+                PointerButton.Primary => EngineButton.Left,
+                _ => EngineButton.None
             };
+            if (_button == EngineButton.None)
+                return;
             Mouse(EngineMouseAction.Press, _button, args.Position, args.Modifiers);
         }
         else if (args.Button == PointerButton.Primary)
         {
             _button = EngineButton.None;
-            _anchor = point;
+            _view!.Drag = point;
             _rectangle = (args.Modifiers & KeyModifiers.Alt) != 0;
             Selection = args.ClickCount switch
             {
@@ -117,8 +119,10 @@ public sealed partial class TerminalNode
         if (!released && (point.Y < _origin.Y || point.Y > _origin.Y + _viewport.Height))
             ScrollBy(point.Y < _origin.Y ? 1 : -1);
         var end = CellAt(point);
-        if (!_anchor.Equals(end) && _anchor.Column < Frame.Columns && _anchor.Row < Frame.History + Frame.Rows.Length)
-            Selection = new(_anchor, end, _rectangle);
+        if (_view!.Drag is { } anchor && !anchor.Equals(end))
+            Selection = new(anchor, end, _rectangle);
+        if (released)
+            _view.Drag = null;
         if (released && _copyOnSelect && Selection != null)
             Observe(CopyAsync());
     }

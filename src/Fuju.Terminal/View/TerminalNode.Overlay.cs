@@ -135,8 +135,8 @@ public sealed partial class TerminalNode : IAnimator
             var cursor = owner.Frame.Cursor;
             var cell = owner.CursorCell;
             float pixel = 1 / owner._scale;
-            var color = cursor.Color == 0 ? context.Theme.Get(TerminalTheme.Cursor) : Color.Argb(cursor.Color);
-            if (owner._composition.Length > 0)
+            var color = !owner.Frame.CursorOverride ? context.Theme.Get(TerminalTheme.Cursor) : Color.Argb(cursor.Color);
+            if (owner.ScrollOffset == 0 && owner._composition.Length > 0)
             {
                 owner.Shape(WindowHost!.TextSystem, owner._composition, 0);
                 float width = owner._buffer.RunWidths[0];

@@ -131,7 +131,7 @@ public sealed partial class TerminalNode
                 matched = 0;
             nextRow++;
             if (y + 1 == frame.Rows.Length && nextRow < limit &&
-                !probe.Capture(Math.Max(0, frame.History - nextRow)))
+                !probe.CaptureRow(nextRow))
                 return false;
         }
         return Reveal(text, (candidate ?? wrapped) is { } hit ? new(hit.Start, hit.End) : null);
@@ -144,6 +144,8 @@ public sealed partial class TerminalNode
     private bool Reveal(string text, TerminalSelection? match)
     {
         _query = text;
+        if (_view != null)
+            _view.Match = match;
         _match = match;
         _overlay.InvalidatePaint();
         if (match == null)

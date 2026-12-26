@@ -205,6 +205,7 @@ public sealed partial class TerminalNode : Node
         ClearImages();
         _measured = null;
         _accessible = null;
+        _paintedTheme = null;
         _selection = null;
         StopSearch();
         _match = null;

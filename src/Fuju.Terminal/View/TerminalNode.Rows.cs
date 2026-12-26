@@ -50,10 +50,15 @@ public sealed partial class TerminalNode
         }
     }
 
-    private static Color Resolve(PaintContext context, uint argb, int? index, Color fallback)
+    private Color Resolve(PaintContext context, uint argb, int index, Color fallback, bool background = false)
     {
-        if (index is int ansi and >= 0 and < 16 && argb == TerminalTheme.Defaults[ansi])
-            return context.Theme.Get(TerminalTheme.Ansi(ansi));
+        if ((uint)index < 16)
+        {
+            if (context.Theme.Variant == Theming.ThemeVariant.HighContrast)
+                return context.Theme.Get(background ? TerminalTheme.Background : TerminalTheme.Foreground);
+            if ((Frame.PaletteOverrides & (1u << index)) == 0)
+                return context.Theme.Get(TerminalTheme.Ansi(index));
+        }
         return argb == 0 ? fallback : Color.Argb(argb);
     }
 
@@ -62,16 +67,16 @@ public sealed partial class TerminalNode
         bool inverse = (cell.Style & EngineStyle.Inverse) != 0;
         if (background != inverse)
             return Resolve(context, cell.Background, cell.BackgroundIndex,
-                Frame.Background == 0xFF000000 ? context.Theme.Get(TerminalTheme.Background) : Color.Argb(Frame.Background));
+                Frame.BackgroundOverride ? Color.Argb(Frame.Background) : context.Theme.Get(TerminalTheme.Background), true);
         return Resolve(context, cell.Foreground, cell.ForegroundIndex,
-            Frame.Foreground == 0xFFFFFFFF ? context.Foreground : Color.Argb(Frame.Foreground));
+            Frame.ForegroundOverride ? Color.Argb(Frame.Foreground) : context.Foreground);
     }
 
     private sealed class RowNode(TerminalNode owner, int y, bool background) : Node
     {
         // A synchronized release or another attachment's capture can give us
         // every row. Compare the cells and their out-of-line combining marks
-        // before invalidating either plane. Row identity survives edits.
+        // before invalidating either plane.
         private EngineCell[] _cells = [];
         private uint[] _marks = [];
         private ShapedGlyph[] _glyphs = [];

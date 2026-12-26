@@ -8,6 +8,7 @@ public sealed partial class TerminalNode
     private readonly Dictionary<uint, Texture> _textures = [];
     private EnginePlacement[] _placements = [];
     private int _placementCount;
+    private readonly Dictionary<uint, ulong> _unavailable = [];
     private ulong _generation;
     private int _imageTop;
     private byte[] _pixels = [];
@@ -24,6 +25,7 @@ public sealed partial class TerminalNode
         foreach (var texture in _textures.Values)
             texture.Bitmap.Dispose();
         _textures.Clear();
+        _unavailable.Clear();
         _placements = [];
         _pixels = [];
         _placementCount = 0;
@@ -38,7 +40,8 @@ public sealed partial class TerminalNode
         {
             bool current = true;
             foreach (ref readonly var p in images)
-                if (!_textures.TryGetValue(p.ImageId, out var cached) || cached.Generation != p.Generation)
+                if ((!_textures.TryGetValue(p.ImageId, out var cached) || cached.Generation != p.Generation) &&
+                    (!_unavailable.TryGetValue(p.ImageId, out var failed) || failed != p.Generation))
                 {
                     current = false;
                     break;
@@ -47,6 +50,7 @@ public sealed partial class TerminalNode
                 return;
         }
 
+        _unavailable.Clear();
         _generation = Frame.PlacementsGeneration;
         _imageTop = Frame.Top;
         _placementCount = images.Length;
@@ -67,7 +71,10 @@ public sealed partial class TerminalNode
             if (texture?.Generation != p.Generation)
             {
                 if (!LoadPixels(p, available, out int width, out int height))
+                {
+                    _unavailable[p.ImageId] = p.Generation;
                     continue;
+                }
                 var bytes = _pixels.AsSpan(0, width * height * 4);
                 if (texture != null && texture.Bitmap.Width == width && texture.Bitmap.Height == height)
                 {
@@ -86,6 +93,8 @@ public sealed partial class TerminalNode
                 available -= size;
                 texture.Visible = true;
             }
+            else
+                _unavailable[p.ImageId] = p.Generation;
         }
         foreach (var pair in _textures)
             if (!pair.Value.Visible)
