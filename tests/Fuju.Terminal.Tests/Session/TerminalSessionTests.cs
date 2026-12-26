@@ -315,26 +315,67 @@ public sealed class TerminalSessionTests
     }
 
     [TestMethod]
+    public async Task TokenizedShellIntegrationIgnoresUnauthenticatedMarkers()
+    {
+        var connection = new Connection
+        {
+            ShellIntegrationState = ShellIntegrationState.Injected,
+            ShellIntegrationToken = "0123456789abcdef"
+        };
+        await using var session = new TerminalSession(connection);
+        Assert.AreEqual(ShellIntegrationConfidence.Injected, session.IntegrationConfidence);
+        await session.FeedAsync("\e]133;A\a$ \e]133;B\a");
+        Assert.AreEqual(0L, session.PromptCount);
+        Assert.IsFalse(session.IsAtPrompt);
+        Assert.AreEqual(ShellIntegrationConfidence.Injected, session.IntegrationConfidence);
+
+        await session.FeedAsync(
+            "\e]133;A;aid=0123456789abcdef\a$ \e]133;B;aid=0123456789abcdef\aecho hi\r\n" +
+            "\e]133;C;aid=0123456789abcdef\aout");
+        Assert.AreEqual(1L, session.PromptCount);
+        Assert.AreEqual(ShellIntegrationConfidence.Observed, session.IntegrationConfidence);
+        var next = session.WaitForPromptAsync(1);
+
+        await session.FeedAsync("\e]133;D;0\a\e]133;A\a\e]133;D;0;aid=wrong\a!");
+        Assert.IsFalse(next.IsCompleted);
+        Assert.IsEmpty(session.Commands);
+        Assert.AreEqual("out\n!", session.ActiveCommand?.Output);
+
+        await session.FeedAsync("\e]133;D;7;aid=0123456789abcdef\a\e]133;A;aid=0123456789abcdef\a");
+        Assert.AreEqual(2L, await next.WaitAsync(Timeout));
+        Assert.AreEqual(new TerminalCommand(1, "echo hi", "out\n!", 7, false), session.Commands.Single());
+    }
+
+    [TestMethod]
     [DoNotParallelize]
     public async Task ObserversReceiveCoalescedStateAcrossScopeLifetimes()
     {
         await using var session = new TerminalSession();
-        using (var ui = UITest.Mount(() => UI.Text(() =>
-        {
-            // The scope remains current globally during a concurrent host read.
-            var worker = Task.Run(() =>
+        var showFirst = new Signal<bool>(true);
+        using (var ui = UITest.Mount(() => UI.Column(
+            UI.Show(() => showFirst.Value, () => UI.Text(() =>
             {
-                SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+                // The scope remains current globally during a concurrent host read.
+                var worker = Task.Run(() =>
+                {
+                    SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+                    return session.Title;
+                });
+                Assert.IsTrue(worker.Wait(Timeout));
                 return session.Title;
-            });
-            Assert.IsTrue(worker.Wait(Timeout));
-            return session.Title;
-        })))
+            })),
+            UI.Text(() => "kept:" + session.Title))))
         {
             var feed = session.FeedAsync("\e]2;first\a\e]2;second\a");
             ui.RunUntil(() => feed.IsCompletedSuccessfully);
             ui.RunUntilIdle();
-            ui.FindByText("second");
+            ui.FindByText("kept:second");
+            showFirst.Value = false;
+            ui.RunUntilIdle();
+            var afterClose = session.FeedAsync("\e]2;survived\a");
+            ui.RunUntil(() => afterClose.IsCompletedSuccessfully);
+            ui.RunUntilIdle();
+            ui.FindByText("kept:survived");
         }
         await session.FeedAsync("\e]2;detached\a");
         using var next = UITest.Mount(() => UI.Text(() => session.Title));
@@ -355,6 +396,8 @@ public sealed class TerminalSessionTests
         internal int Disposals;
 
         public bool ReportsProcessExit { get; init; }
+        public ShellIntegrationState ShellIntegrationState { get; init; }
+        public string? ShellIntegrationToken { get; init; }
         public Task<int> ExitCode => Task.FromResult(0);
 
         public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)

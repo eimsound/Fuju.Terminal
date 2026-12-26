@@ -73,7 +73,7 @@ public enum ShellIntegrationConfidence
 /// <summary>An OSC 133 command with its retained plain text output. Exit status may be absent.</summary>
 public sealed record TerminalCommand(long Id, string Command, string Output, int? ExitCode, bool Truncated)
 {
-    /// <summary>Origin of the record. Any program may emit these markers, including with injected shell hooks.</summary>
+    /// <summary>Origin of the record. Injected local shell hooks tag markers with a per-launch token; other transports accept unauthenticated markers.</summary>
     public string Source => "OSC 133";
 }
 

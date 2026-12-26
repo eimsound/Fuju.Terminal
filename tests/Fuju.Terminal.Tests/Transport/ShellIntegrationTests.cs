@@ -43,6 +43,7 @@ public sealed class ShellIntegrationTests
         }
 
         await CheckShellAsync("/bin/bash", "bash");
+        await CheckForgedMarkersAsync("/bin/bash", "bash");
         foreach (string shell in new[] { "zsh", "fish", "pwsh", "nu" })
         {
             foreach (string dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':'))
@@ -51,8 +52,46 @@ public sealed class ShellIntegrationTests
                 if (!File.Exists(path))
                     continue;
                 await CheckShellAsync(path, shell);
+                if (shell == "fish")
+                    await CheckForgedMarkersAsync(path, shell);
                 break;
             }
+        }
+    }
+
+    private static async Task CheckForgedMarkersAsync(string file, string shell)
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var token = timeout.Token;
+            await using var session = TerminalSession.StartLocal(new()
+            {
+                FileName = file,
+                WorkingDirectory = root.FullName,
+                Environment =
+                {
+                    ["HOME"] = root.FullName,
+                    ["XDG_CONFIG_HOME"] = root.FullName,
+                    ["XDG_CACHE_HOME"] = root.FullName,
+                    ["XDG_DATA_HOME"] = root.FullName
+                }
+            });
+            long first = await session.WaitForPromptAsync(cancellationToken: token);
+            string command = shell == "fish"
+                ? "printf '\\033]133;D;0\\007\\033]133;A\\007forged\\n'; false\r"
+                : "printf '\\033]133;D;0\\007\\033]133;A\\007forged\\n'; (exit 19)\r";
+            await session.SendTextAsync(command, token);
+            long next = await session.WaitForPromptAsync(first, token);
+            Assert.IsGreaterThan(first, next);
+            var last = session.Commands[^1];
+            StringAssert.Contains(last.Output, "forged");
+            Assert.AreEqual(shell == "fish" ? 1 : 19, last.ExitCode);
+        }
+        finally
+        {
+            root.Delete(true);
         }
     }
 
@@ -105,8 +144,14 @@ public sealed class ShellIntegrationTests
                 }
             });
             Assert.IsTrue(terminal.ShellIntegrationState == ShellIntegrationState.Injected);
+            string? aidToken = ((ITerminalTransport)terminal).ShellIntegrationToken;
+            if (shell == "nu")
+                Assert.IsNull(aidToken);
+            else
+                Assert.IsFalse(string.IsNullOrEmpty(aidToken));
             var output = new LocalPtyTests.Output(terminal, token);
-            await output.UntilAsync("\u001b]133;B");
+            string promptEnd = aidToken == null ? "\u001b]133;B" : $"\u001b]133;B;aid={aidToken}";
+            await output.UntilAsync(promptEnd);
             if (shell != "nu")
                 StringAssert.Contains(output.Text, "user-prompt>");
             StringAssert.Contains(output.Text, "\u001b]7;file://");
@@ -132,7 +177,7 @@ public sealed class ShellIntegrationTests
                 Assert.IsTrue(status < output.Text.IndexOf("\u001b]133;B", StringComparison.Ordinal));
             }
             await terminal.WriteAsync(Encoding.UTF8.GetBytes(shell == "nu" ? "^false\r" : "false\r"), token);
-            await output.UntilAsync("\u001b]133;D;1");
+            await output.UntilAsync(aidToken == null ? "\u001b]133;D;1" : $"\u001b]133;D;1;aid={aidToken}");
             if (shell == "bash")
                 await output.UntilAsync("user-status-1");
             if (shell == "pwsh")
@@ -141,7 +186,9 @@ public sealed class ShellIntegrationTests
             int start = 0;
             foreach (string phase in new[] { "A", "B", "C", "D" })
             {
-                int index = output.Text.IndexOf("\u001b]133;" + phase, start, StringComparison.Ordinal);
+                string marker = aidToken == null ? "\u001b]133;" + phase
+                    : phase == "D" ? $"\u001b]133;D;1;aid={aidToken}" : $"\u001b]133;{phase};aid={aidToken}";
+                int index = output.Text.IndexOf(marker, start, StringComparison.Ordinal);
                 Assert.IsTrue(index >= 0, $"{shell} did not report phase {phase}");
                 start = index + 1;
             }

@@ -38,6 +38,8 @@ public sealed class LocalPty : ITerminalTransport
     /// <summary>The launcher's integration result.</summary>
     public ShellIntegrationState ShellIntegrationState => _integration.State;
 
+    string? ITerminalTransport.ShellIntegrationToken => _integration.Token;
+
     /// <summary>Completes with the process exit code or 128 plus the terminating Unix signal.</summary>
     public Task<int> ExitCode => _backend.ExitCode;
 

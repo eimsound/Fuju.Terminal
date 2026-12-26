@@ -22,6 +22,9 @@ public interface ITerminalTransport : IAsyncDisposable
     /// <summary>Shell hooks supplied at launch, before any markers have arrived.</summary>
     ShellIntegrationState ShellIntegrationState => ShellIntegrationState.Disabled;
 
+    /// <summary>Per-launch OSC 133 aid token emitted by injected shell hooks, or null to accept unauthenticated markers.</summary>
+    string? ShellIntegrationToken => null;
+
     /// <summary>Completes with the remote exit status. Drain remaining output even after exit.</summary>
     Task<int> ExitCode { get; }
 

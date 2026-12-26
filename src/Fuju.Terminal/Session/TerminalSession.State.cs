@@ -20,8 +20,14 @@ public sealed partial class TerminalSession
         new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.DropOldest });
     private readonly Channel<string> _writes = Channel.CreateBounded<string>(8);
 
-    private readonly Dictionary<SynchronizationContext, CancellationTokenRegistration> _observers = [];
-    private WeakReference<SynchronizationContext>? _posted;
+    private sealed class StateObserver(TerminalSession owner, Scope scope)
+    {
+        internal Inbox<bool> Inbox { get; } = new(_ => owner.Flush(scope));
+        internal CancellationTokenRegistration Registration { get; set; }
+    }
+
+    private readonly Dictionary<Scope, StateObserver> _observers = [];
+    private Scope? _pending;
     private bool _dirty;
     private int _revision;
 
@@ -29,33 +35,61 @@ public sealed partial class TerminalSession
     {
         lock (_gate)
         {
-            // CurrentScope is process-wide. Only Fuju installs its own scope
-            // context on the UI thread. A host worker can have a context too.
-            if (SynchronizationContext.Current is { } context &&
-                context.GetType().Assembly == typeof(Scope).Assembly &&
-                Scope.CurrentScope is { IsDisposed: false } scope)
+            // Fuju 0.1.0-preview.32 keeps Scope.CurrentScope in a process-wide static;
+            // keep the context check until Fuju ships thread-local scope state.
+            if (Scope.CurrentScope is { IsDisposed: false } scope &&
+                SynchronizationContext.Current is { } context &&
+                context.GetType().Assembly == typeof(Scope).Assembly)
             {
                 Track(ref _revision);
-                if (_disposed == 0 && !_observers.ContainsKey(context))
-                    _observers.Add(context, scope.CancellationToken.UnsafeRegister(_ => Unsubscribe(context), null));
+                if (_disposed == 0 && !_observers.ContainsKey(scope))
+                {
+                    var observer = new StateObserver(this, scope);
+                    _observers.Add(scope, observer);
+                    observer.Registration = scope.CancellationToken.UnsafeRegister(_ => Unsubscribe(scope), null);
+                }
             }
             return field;
         }
     }
 
-    private void Unsubscribe(SynchronizationContext context)
+    private void Unsubscribe(Scope scope)
     {
         lock (_gate)
         {
-            _observers.Remove(context);
-            if (_posted != null && _posted.TryGetTarget(out var target) && target == context)
+            if (!_observers.Remove(scope, out var observer))
+                return;
+            observer.Inbox.Dispose();
+            if (_pending == scope)
             {
-                // A closing dispatcher can drop a pending delivery.
-                _posted = null;
+                // A closing scope drops its pending inbox delivery.
+                _pending = null;
                 _dirty = true;
                 Publish();
             }
         }
+    }
+
+    private void Flush(Scope scope)
+    {
+        lock (_gate)
+        {
+            if (_pending != scope)
+                return;
+            _pending = null;
+        }
+        Changed(ref _revision);
+    }
+
+    private void CloseObservers()
+    {
+        _pending = null;
+        foreach (var observer in _observers.Values)
+        {
+            observer.Inbox.Dispose();
+            observer.Registration.Unregister();
+        }
+        _observers.Clear();
     }
 
     private void Publish()
@@ -63,20 +97,16 @@ public sealed partial class TerminalSession
         if (!_dirty)
             return;
         _dirty = false;
-        if (_posted != null || _observers.Count == 0)
+        if (_pending != null || _observers.Count == 0)
             return;
-        var context = _observers.Keys.First();
-        var delivery = _posted = new(context);
-        context.Post(_ =>
+        foreach (var (scope, observer) in _observers)
         {
-            lock (_gate)
+            if (observer.Inbox.Send(true))
             {
-                if (_posted != delivery)
-                    return;
-                _posted = null;
+                _pending = scope;
+                return;
             }
-            Changed(ref _revision);
-        }, null);
+        }
     }
 
     /// <summary>Whether the peer is still running. Completion also waits for trailing output.</summary>
@@ -180,6 +210,8 @@ public sealed partial class TerminalSession
                 break;
             case EngineEvent.PromptStart when (EnginePrompt)a == EnginePrompt.Primary:
             case EngineEvent.InputStart or EngineEvent.OutputStart or EngineEvent.CommandEnd:
+                if (_integrationToken != null && !extra.SequenceEqual(_integrationToken))
+                    return default;
                 _marker = kind;
                 _argument = kind == EngineEvent.OutputStart ? Encoding.UTF8.GetString(data) : "";
                 _status = b == 0 ? null : a;

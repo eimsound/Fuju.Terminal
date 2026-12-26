@@ -11,6 +11,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     private readonly ITerminalTransport? _transport;
     private readonly TerminalEngine _engine;
     private readonly bool _allowQueries;
+    private readonly byte[]? _integrationToken;
     private readonly Lock _gate = new();
     private readonly CancellationTokenSource _stop = new();
     private readonly Channel<Job> _jobs = Channel.CreateBounded<Job>(new BoundedChannelOptions(32)
@@ -94,6 +95,8 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
             _engine.SetPullHistory(false);
         if (transport?.ShellIntegrationState == ShellIntegrationState.Injected)
             _confidence = ShellIntegrationConfidence.Injected;
+        if (transport?.ShellIntegrationToken is { Length: > 0 } token)
+            _integrationToken = Encoding.UTF8.GetBytes(token);
         _executor = Start(ExecuteAsync);
         _writer = Start(WriteAsync);
         _reader = transport == null ? Task.CompletedTask : Start(PumpAsync);
@@ -476,9 +479,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
                     _engine.Dispose();
                     _dirty = true;
                     Publish();
-                    foreach (var registration in _observers.Values)
-                        registration.Unregister();
-                    _observers.Clear();
+                    CloseObservers();
                 }
                 _stop.Dispose();
             }

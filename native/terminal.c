@@ -149,12 +149,14 @@ static void hold(GhosttyTerminal t, void *p, bool held) {
     ((Engine *)p)->held = held;
     emit(p, EVENT_RENDER_HOLD, held, 0, EMPTY, EMPTY, NULL);
 }
+extern GhosttyString fuju_terminal_semantic_aid(GhosttyTerminal);
 static void semantic(GhosttyTerminal t, void *p, const GhosttyTerminalSemanticPrompt *s) {
+    GhosttyString aid = fuju_terminal_semantic_aid(t);
     switch (s->kind) {
-        case GHOSTTY_SEMANTIC_PROMPT_PROMPT_START: emit(p, EVENT_PROMPT_START, s->prompt_kind, 0, EMPTY, EMPTY, NULL); break;
-        case GHOSTTY_SEMANTIC_PROMPT_INPUT_START: emit(p, EVENT_INPUT_START, 0, 0, EMPTY, EMPTY, NULL); break;
-        case GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START: emit(p, EVENT_OUTPUT_START, 0, 0, s->command, EMPTY, NULL); break;
-        case GHOSTTY_SEMANTIC_PROMPT_COMMAND_END: emit(p, EVENT_COMMAND_END, s->exit_code, s->has_exit_code, s->error, EMPTY, NULL); break;
+        case GHOSTTY_SEMANTIC_PROMPT_PROMPT_START: emit(p, EVENT_PROMPT_START, s->prompt_kind, 0, EMPTY, aid, NULL); break;
+        case GHOSTTY_SEMANTIC_PROMPT_INPUT_START: emit(p, EVENT_INPUT_START, 0, 0, EMPTY, aid, NULL); break;
+        case GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START: emit(p, EVENT_OUTPUT_START, 0, 0, s->command, aid, NULL); break;
+        case GHOSTTY_SEMANTIC_PROMPT_COMMAND_END: emit(p, EVENT_COMMAND_END, s->exit_code, s->has_exit_code, s->error, aid, NULL); break;
         default: break;
     }
 }

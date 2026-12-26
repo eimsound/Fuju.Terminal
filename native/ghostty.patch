@@ -205,7 +205,12 @@
  }
 --- a/src/terminal/c/terminal.zig
 +++ b/src/terminal/c/terminal.zig
-@@ -840,0 +841,37 @@
+@@ -91,0 +92 @@
++    semantic_aid: []const u8 = "",
+@@ -785,0 +787,2 @@
++        wrapper.semantic_aid = event.aid;
++        defer wrapper.semantic_aid = "";
+@@ -840,0 +844,41 @@
 +
 +// IL/DL (including SD) copy cells without moving PageList pins. Only
 +// move external grid references, leaving cursor and image pins alone.
@@ -243,12 +248,74 @@
 +    }
 +    return mask;
 +}
-@@ -2215,0 +2253 @@
++
++pub fn semantic_aid(terminal_: Terminal) callconv(lib.calling_conv) lib.String {
++    return .init(terminal_.?.semantic_aid);
++}
+@@ -2215,0 +2260 @@
 +    t.line_shift = .{ .context = wrapper, .move = moveTrackedLines };
 --- a/src/lib_vt.zig
 +++ b/src/lib_vt.zig
-@@ -320,0 +321 @@
+@@ -320,0 +321,2 @@
 +        @export(&c.terminal.color_overrides, .{ .name = "fuju_terminal_color_overrides" });
++        @export(&c.terminal.semantic_aid, .{ .name = "fuju_terminal_semantic_aid" });
+--- a/src/terminal/stream_terminal.zig
++++ b/src/terminal/stream_terminal.zig
+@@ -479,6 +479,7 @@
+         /// shell sent one. Empty otherwise. Few shells send this, and the
+         /// exit code is the usual way to tell whether a command failed.
+         err: []const u8 = "",
++        aid: []const u8 = "",
+ 
+         /// C: GhosttySemanticPromptKind
+         pub const Kind = lib.Enum(lib.target, &.{
+@@ -954,6 +955,7 @@
+     fn semanticPrompt(self: *Handler, cmd: osc.Command.SemanticPrompt) !void {
+         try self.terminal.semanticPrompt(cmd);
+         const func = self.effects.semantic_prompt orelse return;
++        const aid = cmd.readOption(.aid) orelse "";
+         switch (cmd.action) {
+             .fresh_line => {},
+ 
+@@ -970,11 +972,12 @@
+                     .continuation => .continuation,
+                     .secondary => .secondary,
+                 } else .primary,
++                .aid = aid,
+             }),
+ 
+             .end_prompt_start_input,
+             .end_prompt_start_input_terminate_eol,
+-            => func(self, .{ .kind = .input_start }),
++            => func(self, .{ .kind = .input_start, .aid = aid }),
+ 
+             .end_input_start_output => {
+                 // Decoding never makes the command line longer, so a
+@@ -984,7 +987,7 @@
+                 const alloc = self.terminal.gpa();
+                 const buf = alloc.alloc(u8, cmd.options_unvalidated.len) catch |err| {
+                     log.warn("error allocating semantic prompt command line err={}", .{err});
+-                    func(self, .{ .kind = .output_start });
++                    func(self, .{ .kind = .output_start, .aid = aid });
+                     return;
+                 };
+                 defer alloc.free(buf);
+@@ -993,12 +996,13 @@
+                     writer.buffered()
+                 else |_|
+                     "";
+-                func(self, .{ .kind = .output_start, .command = command });
++                func(self, .{ .kind = .output_start, .command = command, .aid = aid });
+             },
+ 
+             .end_command => func(self, .{
+                 .kind = .command_end,
+                 .exit_code = cmd.readOption(.exit_code),
+                 .err = cmd.readOption(.err) orelse "",
++                .aid = aid,
+             }),
+         }
+     }
 --- a/src/terminal/Terminal.zig
 +++ b/src/terminal/Terminal.zig
 @@ -49,0 +50,4 @@

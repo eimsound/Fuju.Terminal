@@ -15,7 +15,8 @@ string output = session.Commands[^1].Output;
 ```
 
 Prompt waits use OSC 133. Redrawing the same prompt on resize does not signal another command.
-The markers are untrusted even if the shell integration was injected. Use a cancellation token when the program might omit markers.
+Injected local shell hooks tag markers with a per-launch token so passive command output cannot forge boundaries,
+though code running as the user can still inspect the shell. Use a cancellation token when the program might omit markers.
 The working directory and all reported strings are untrusted program output. A command
 without an explicit command line uses the text echoed after the input marker. Output is
 the retained rendered text up to the cursor, limited to the last 65,536 UTF-16 units.

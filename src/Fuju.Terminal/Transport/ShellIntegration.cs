@@ -1,13 +1,16 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 
 namespace Fuju.Terminal;
 
 internal sealed class ShellIntegration : IDisposable
 {
+    private const string TokenPlaceholder = "__TERM_TOKEN__";
     private DirectoryInfo? _directory;
     internal ShellIntegrationState State { get; private set; }
+    internal string? Token { get; private set; }
 
     internal string[] Prepare(ShellIntegrationMode mode, string file, string[] args, Dictionary<string, string> env)
     {
@@ -34,18 +37,18 @@ internal sealed class ShellIntegration : IDisposable
                 switch (shell)
                 {
                     case "bash" when !OperatingSystem.IsWindows():
-                        return ["--rcfile", Write(".bashrc", Bash), "-i"];
+                        return ["--rcfile", Write(".bashrc", WithToken(Bash)), "-i"];
                     case "zsh" when !OperatingSystem.IsWindows():
                         string restore = env.TryGetValue("ZDOTDIR", out string? original)
                             ? "export ZDOTDIR='" + original.Replace("'", "'\\''") + "'"
                             : "unset ZDOTDIR";
-                        Write(".zshenv", restore + "\n" + Zsh);
+                        Write(".zshenv", restore + "\n" + WithToken(Zsh));
                         env["ZDOTDIR"] = _directory!.FullName;
                         return args;
                     case "fish" when !OperatingSystem.IsWindows():
-                        return ["-i", "-C", Fish];
+                        return ["-i", "-C", WithToken(Fish)];
                     case "pwsh":
-                        return [.. args, "-NoExit", "-Command", PowerShell];
+                        return [.. args, "-NoExit", "-Command", WithToken(PowerShell)];
                     case "nu":
                         return ["--execute", "$env.config.shell_integration.osc7 = true; $env.config.shell_integration.osc133 = true"];
                 }
@@ -53,6 +56,7 @@ internal sealed class ShellIntegration : IDisposable
             catch (Exception e) when (mode == ShellIntegrationMode.Auto && e is IOException or UnauthorizedAccessException)
             {
                 Dispose();
+                Token = null;
                 State = ShellIntegrationState.Failed;
                 return args;
             }
@@ -62,6 +66,12 @@ internal sealed class ShellIntegration : IDisposable
             throw new NotSupportedException("This invocation does not support interactive shell integration.");
         State = ShellIntegrationState.Unsupported;
         return args;
+    }
+
+    private string WithToken(string script)
+    {
+        Token ??= RandomNumberGenerator.GetHexString(32, lowercase: true);
+        return script.Replace(TokenPlaceholder, Token, StringComparison.Ordinal);
     }
 
     private string Write(string name, string script)
@@ -103,28 +113,28 @@ internal sealed class ShellIntegration : IDisposable
         __term_before_prompt() {
             local result=$?
             if [[ ${__term_running-} ]]; then
-                printf '\033]133;D;%d\007' "$result"
+                printf '\033]133;D;%d;aid=__TERM_TOKEN__\007' "$result"
             fi
             unset __term_ready __term_running
             return "$result"
         }
         __term_prompt() {
             __term_cwd
-            printf '\033]133;A\007'
-            local end='\[\e]133;B\a\]'
+            printf '\033]133;A;aid=__TERM_TOKEN__\007'
+            local end='\[\e]133;B;aid=__TERM_TOKEN__\a\]'
             [[ $PS1 == *"$end" ]] || PS1+="$end"
         }
         __term_arm=''
         if (( BASH_VERSINFO[0] > 4 || BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4 )); then
             # PS0 is expanded only before a command, including on Bash 4.4.
             # An empty substring lets the arithmetic update run in this shell.
-            PS0+='\e]133;C\a${__term_arm:0:$((__term_running=1,0))}'
+            PS0+='\e]133;C;aid=__TERM_TOKEN__\a${__term_arm:0:$((__term_running=1,0))}'
         elif [[ -z $(trap -p DEBUG) ]]; then
             __term_debug() {
                 if [[ ${__term_ready-} && $BASH_COMMAND != __term_before_prompt ]]; then
                     unset __term_ready
                     __term_running=1
-                    printf '\033]133;C\007'
+                    printf '\033]133;C;aid=__TERM_TOKEN__\007'
                 fi
             }
             trap __term_debug DEBUG
@@ -144,13 +154,13 @@ internal sealed class ShellIntegration : IDisposable
         if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then source "${ZDOTDIR-$HOME}/.zshenv"; fi
         [[ -o interactive && -o rcs ]] || return
         """ + "\n" + ReportDirectory + "\n" + """
-        __term_line_init() { printf '\033]133;B\007'; }
+        __term_line_init() { printf '\033]133;B;aid=__TERM_TOKEN__\007'; }
         __term_precmd() {
             local result=$?
-            if [[ ${__term_running-} ]]; then printf '\033]133;D;%d\007' "$result"; fi
+            if [[ ${__term_running-} ]]; then printf '\033]133;D;%d;aid=__TERM_TOKEN__\007' "$result"; fi
             unset __term_running
             __term_cwd
-            printf '\033]133;A\007'
+            printf '\033]133;A;aid=__TERM_TOKEN__\007'
             # Install after user startup so dynamic prompts can still replace PS1.
             if [[ -o zle ]]; then
                 if [[ ${__term_zle-} ]]; then return; fi
@@ -160,12 +170,12 @@ internal sealed class ShellIntegration : IDisposable
                     return
                 fi
             fi
-            local end=$'%{\033]133;B\007%}'
+            local end=$'%{\033]133;B;aid=__TERM_TOKEN__\007%}'
             [[ $PS1 == *"$end" ]] || PS1+="$end"
         }
         __term_preexec() {
             typeset -g __term_running=1
-            printf '\033]133;C\007'
+            printf '\033]133;C;aid=__TERM_TOKEN__\007'
         }
         precmd_functions+=(__term_precmd)
         preexec_functions+=(__term_preexec)
@@ -173,24 +183,16 @@ internal sealed class ShellIntegration : IDisposable
 
     private const string Fish = """
         functions -c fish_prompt __term_user_prompt
-        if string match -rq '^[1-3]\.' $version
-            function fish_prompt
-                set -l text (__term_user_prompt | string collect -N)
-                set -l path (string escape --style=url "$PWD" | string replace -ai '%2F' /)
-                printf '\e]7;file://%s\a\e]133;A\a%s\e]133;B\a' "$path" "$text"
-            end
-            function __term_preexec --on-event fish_preexec
-                printf '\e]133;C\a'
-            end
-            function __term_postexec --on-event fish_postexec
-                printf '\e]133;D;%d\a' $status
-            end
-        else
-            # fish 4 emits the other markers itself.
-            function fish_prompt
-                __term_user_prompt
-                printf '\e]133;B\a'
-            end
+        function fish_prompt
+            set -l text (__term_user_prompt | string collect -N)
+            set -l path (string escape --style=url "$PWD" | string replace -ai '%2F' /)
+            printf '\e]7;file://%s\a\e]133;A;aid=__TERM_TOKEN__\a%s\e]133;B;aid=__TERM_TOKEN__\a' "$path" "$text"
+        end
+        function __term_preexec --on-event fish_preexec
+            printf '\e]133;C;aid=__TERM_TOKEN__\a'
+        end
+        function __term_postexec --on-event fish_postexec
+            printf '\e]133;D;%d;aid=__TERM_TOKEN__\a' $status
         end
         """;
 
@@ -202,7 +204,7 @@ internal sealed class ShellIntegration : IDisposable
             function global:PSConsoleHostReadLine {
                 $line = & $global:__termRead
                 $global:__termRunning = $true
-                [Console]::Write("`e]133;C`a")
+                [Console]::Write("`e]133;C;aid=__TERM_TOKEN__`a")
                 return $line
             }
         }
@@ -211,18 +213,18 @@ internal sealed class ShellIntegration : IDisposable
             if ($global:__termRunning) {
                 $last = $ExecutionContext.SessionState.PSVariable.GetValue('global:LASTEXITCODE', 0)
                 $code = if ($ok) { 0 } elseif ($last) { $last } else { 1 }
-                [Console]::Write("`e]133;D;$code`a")
+                [Console]::Write("`e]133;D;$code;aid=__TERM_TOKEN__`a")
                 $global:__termRunning = $false
             }
             if ($PWD.Provider.Name -eq 'FileSystem') {
                 $uri = [Uri]::new($PWD.ProviderPath).AbsoluteUri
                 [Console]::Write("`e]7;$uri`a")
             }
-            [Console]::Write("`e]133;A`a")
+            [Console]::Write("`e]133;A;aid=__TERM_TOKEN__`a")
             # Restore $? for the user's prompt without adding to $Error.
             if (!$ok) { Write-Error 'Command failed' -ErrorAction Ignore }
             $text = & $global:__termPrompt
-            return "$text`e]133;B`a"
+            return "$text`e]133;B;aid=__TERM_TOKEN__`a"
         }
         """;
 }
