@@ -211,7 +211,7 @@ public sealed partial class TerminalSession
         }
 
         internal Task SetSizeAsync(int columns, int rows, int cellWidth, int cellHeight) =>
-            owner.QueueAsync(() =>
+            owner.QueueOutputAsync(() =>
             {
                 if (_detached)
                     return null;
@@ -221,13 +221,18 @@ public sealed partial class TerminalSession
                 return owner.Measure();
             }, default);
 
-        internal Task SetFocusAsync(bool focused) => owner.QueueAsync(() =>
+        internal Task SetFocusAsync(bool focused) => owner.QueueOutputAsync(() =>
         {
             if (_detached)
                 return null;
             Focused = focused;
             return owner.UpdateFocus();
         }, default);
+
+        // Detach is synchronous. Observe failures from best-effort transport
+        // updates, including shutdown racing the enqueue.
+        private async Task ReconcileAsync(Func<Output?> update) =>
+            await owner.QueueOutputAsync(update, default).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
         public void Dispose()
         {
@@ -239,8 +244,8 @@ public sealed partial class TerminalSession
                 owner._views.Remove(this);
                 if (owner._disposed == 0)
                 {
-                    _ = owner.QueueAsync(owner.UpdateFocus, default);
-                    _ = owner.QueueAsync(owner.Measure, default);
+                    _ = ReconcileAsync(owner.UpdateFocus);
+                    _ = ReconcileAsync(owner.Measure);
                 }
             }
         }

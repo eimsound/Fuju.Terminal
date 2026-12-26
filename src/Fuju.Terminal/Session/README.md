@@ -28,7 +28,9 @@ processed. Transport completion drains output before publishing exit status and 
 the terminal available for inspection.
 
 Query replies are off by default. With `AllowQueries`, the engine's replies enter the
-same ordered writer as user input. The reply budget is 2 MiB per feed chunk. Clipboard
+same ordered writer as user input. Replies are limited to 2 MiB per feed chunk. When
+eight reply batches are waiting, further replies are skipped so the session can keep
+reading from a peer that is blocked on its own output. Clipboard
 permission is separate. Supply a standard clipboard text snapshot only while reads are
 authorized and revoke with null. Enable `AllowClipboardWrite` only with host consent and
 consume `ReadClipboardWritesAsync` to perform writes. Neither path accesses a system

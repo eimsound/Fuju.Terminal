@@ -125,15 +125,22 @@ public sealed class TerminalSessionTests
     public async Task SlowWritesLeaveRoomForEchoAndShutdownCancelsTheBacklog()
     {
         var connection = new Connection { Block = true };
-        await using var session = new TerminalSession(connection);
-        var pending = Enumerable.Range(0, 64).Select(_ => session.SendTextAsync("x")).ToArray();
+        await using var session = new TerminalSession(connection, new() { AllowQueries = true });
+        using var view = session.Attach(() => { });
+        await session.FeedAsync("\e[?1004h");
+        var blocked = session.SendTextAsync("x");
         await connection.Started.Task.WaitAsync(Timeout);
+        var pending = Enumerable.Range(0, 64).SelectMany(i => new[]
+        {
+            session.ResizeAsync(80 + i, 24), view.SetFocusAsync(i % 2 == 0), session.SendTextAsync("x")
+        }).Append(blocked).ToArray();
         using var stop = new CancellationTokenSource();
         var cancelled = session.SendTextAsync("y", stop.Token);
         stop.Cancel();
         await Assert.ThrowsAsync<OperationCanceledException>(() => cancelled.WaitAsync(Timeout));
-        await session.FeedAsync("echo").WaitAsync(Timeout);
-        StringAssert.StartsWith(await session.ReadAsync(), "echo");
+        connection.Echo.TrySetResult();
+        await session.WaitForPromptAsync().WaitAsync(Timeout);
+        StringAssert.StartsWith(await session.ReadAsync().WaitAsync(Timeout), "echo");
         session.Dispose();
         await session.DisposeAsync().AsTask().WaitAsync(Timeout);
         var all = Task.WhenAll(pending);
@@ -234,6 +241,8 @@ public sealed class TerminalSessionTests
     {
         internal readonly StringBuilder Input = new();
         internal readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Echo = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _reads;
         internal bool Block;
         internal int Disposals;
 
@@ -241,6 +250,11 @@ public sealed class TerminalSessionTests
 
         public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
         {
+            await Echo.Task.WaitAsync(cancellationToken);
+            if (++_reads <= 32)
+                return Encoding.UTF8.GetBytes("\e[6n", buffer.Span);
+            if (_reads == 33)
+                return Encoding.UTF8.GetBytes("echo\e]133;A\a", buffer.Span);
             await Task.Delay(-1, cancellationToken);
             return 0;
         }
