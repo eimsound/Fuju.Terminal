@@ -1,0 +1,52 @@
+using System.Text;
+using Fuju.Platform;
+
+namespace Fuju.Terminal;
+
+public sealed partial class TerminalSession
+{
+    /// <summary>Send literal UTF-8 input to a writable transport.</summary>
+    public Task SendTextAsync(string text, CancellationToken cancellationToken = default) =>
+        SendAsync(() => Encode(text), cancellationToken);
+
+    /// <summary>Send text using the program's current paste mode.</summary>
+    public Task PasteAsync(string text, CancellationToken cancellationToken = default) =>
+        SendAsync(() => _engine.EncodePaste(Encode(text)).ToArray(), cancellationToken);
+
+    /// <summary>Send a physical key press. Supply text for printable keys in the active layout.</summary>
+    public Task SendKeyAsync(KeyCode key, KeyModifiers modifiers = default, string text = "",
+        CancellationToken cancellationToken = default) =>
+        KeyAsync(key, modifiers, text, EngineKeyAction.Press, 0, default, false, cancellationToken);
+
+    internal Task KeyAsync(KeyCode key, KeyModifiers modifiers, string text, EngineKeyAction action,
+        uint unshifted, KeyModifiers consumed, bool composing, CancellationToken token = default) =>
+        SendAsync(() => _engine.EncodeKey(PhysicalKey(key), Mods(modifiers), Encode(text), action,
+            unshifted, Mods(consumed), composing).ToArray(), token);
+
+    internal Task MouseAsync(EngineMouseAction action, EngineButton button, float x, float y,
+        KeyModifiers modifiers = default, bool pressed = false, CancellationToken token = default) =>
+        SendAsync(() => _engine.EncodeMouse(action, button, x, y, Mods(modifiers), pressed).ToArray(), token);
+
+    private static byte[] Encode(string text)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(Encoding.UTF8.GetByteCount(text), 1 << 20);
+        return Encoding.UTF8.GetBytes(text);
+    }
+
+    private static EngineMods Mods(KeyModifiers m) =>
+        (EngineMods)(((int)m & 15) | (((int)m >> 4) & 48));
+
+    // Contiguous ranges shared by the two physical key tables.
+    private static EngineKey PhysicalKey(KeyCode key) => key switch
+    {
+        <= KeyCode.KanaMode => (EngineKey)key,
+        >= KeyCode.NonConvert and <= KeyCode.NumpadAdd => EngineKey.NonConvert + (key - KeyCode.NonConvert),
+        >= KeyCode.NumpadComma and <= KeyCode.NumpadEqual => EngineKey.NumpadComma + (key - KeyCode.NumpadComma),
+        KeyCode.NumpadMultiply => EngineKey.NumpadMultiply,
+        KeyCode.NumpadSubtract => EngineKey.NumpadSubtract,
+        >= KeyCode.Escape and <= KeyCode.F24 => EngineKey.Escape + (key - KeyCode.Escape),
+        KeyCode.Fn => EngineKey.Fn,
+        >= KeyCode.PrintScreen and <= KeyCode.WakeUp => EngineKey.PrintScreen + (key - KeyCode.PrintScreen),
+        _ => EngineKey.Unidentified
+    };
+}
