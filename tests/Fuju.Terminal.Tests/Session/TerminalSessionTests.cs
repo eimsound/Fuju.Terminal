@@ -157,7 +157,7 @@ public sealed class TerminalSessionTests
         await connection.Started.Task.WaitAsync(Timeout);
         var pending = Enumerable.Range(0, 64).SelectMany(i => new[]
         {
-            session.ResizeAsync(80 + i, 24), view.SetFocusAsync(i % 2 == 0), session.SendTextAsync("x")
+            session.ResizeAsync(81 + i, 24), view.SetFocusAsync(i % 2 == 0), session.SendTextAsync("x")
         }).Append(blocked).ToArray();
         using var stop = new CancellationTokenSource();
         var cancelled = session.SendTextAsync("y", stop.Token);
