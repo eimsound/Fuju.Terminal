@@ -14,6 +14,7 @@ public sealed partial class TerminalSession
     private TerminalProgress? _progress;
     private bool _unread;
     private byte[]? _clipboard;
+    private bool _replyingToClipboard;
     private readonly ArrayBufferWriter<byte> _replies = new();
     private readonly Channel<TerminalSequence> _unknown = Channel.CreateBounded<TerminalSequence>(
         new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.DropOldest });
@@ -78,9 +79,9 @@ public sealed partial class TerminalSession
         }, null);
     }
 
-    /// <summary>Whether the transport is still running or draining output.</summary>
+    /// <summary>Whether the peer is still running. Completion also waits for trailing output.</summary>
     public bool IsRunning { get { Observe(ref _revision); return _running; } }
-    /// <summary>Process exit status once all output has been consumed.</summary>
+    /// <summary>Process exit status, which can arrive before the final output.</summary>
     public int? ExitCode => Observe(ref _exitCode);
     /// <summary>Most recent window title.</summary>
     public string Title => Observe(ref _title);
@@ -113,7 +114,7 @@ public sealed partial class TerminalSession
         _unread = value;
     }
 
-    /// <summary>Supply text for standard clipboard queries, or null to deny. No system clipboard is accessed.</summary>
+    /// <summary>Supply text for one standard clipboard query, or null to deny. No system clipboard is accessed.</summary>
     public void SetClipboardReadSnapshot(string? text)
     {
         byte[]? snapshot = text == null ? null : Encode(text);
@@ -139,15 +140,20 @@ public sealed partial class TerminalSession
         {
             case EngineEvent.Writeback:
                 bool clipboard = data.StartsWith("\e]52;"u8) || data.StartsWith("\e]5522;"u8);
-                if (Writable && (clipboard ? _clipboard != null : _options.AllowQueries) &&
+                if (Writable && (clipboard ? _replyingToClipboard : _allowQueries) &&
                     data.Length <= (2 << 20) - _replies.WrittenCount)
                     _replies.Write(data);
                 return default;
             case EngineEvent.ClipboardRead:
-                return a == 0 && _clipboard != null && (data.IsEmpty || data.SequenceEqual("text/plain"u8))
-                    ? new(true, _clipboard) : default;
+                if ((EngineClipboard)a != EngineClipboard.Standard || _clipboard == null ||
+                    (!data.IsEmpty && !data.SequenceEqual("text/plain"u8)))
+                    return default;
+                var snapshot = _clipboard;
+                _clipboard = null;
+                _replyingToClipboard = true;
+                return new(true, snapshot);
             case EngineEvent.ClipboardWrite:
-                return new(_options.AllowClipboardWrite && a == 0 && data.Length <= 1 << 20 &&
+                return new(_options.AllowClipboardWrite && (EngineClipboard)a == EngineClipboard.Standard && data.Length <= 1 << 20 &&
                     (extra.IsEmpty || extra.SequenceEqual("text/plain"u8)) &&
                     _writes.Writer.TryWrite(Encoding.UTF8.GetString(data)));
             case EngineEvent.UnknownOsc or EngineEvent.UnknownApc:
@@ -160,7 +166,7 @@ public sealed partial class TerminalSession
                 _notificationCount++;
                 _notification = new(Encoding.UTF8.GetString(data), Encoding.UTF8.GetString(extra));
                 break;
-            case EngineEvent.Progress: _progress = a == 0 ? null : new(a, b); break;
+            case EngineEvent.Progress: _progress = (EngineProgress)a == EngineProgress.Remove ? null : new((TerminalProgressState)a, b); break;
             case EngineEvent.RenderHold:
                 if (a == 0)
                     _forceCapture = false;
@@ -170,9 +176,9 @@ public sealed partial class TerminalSession
                 _progress = null;
                 _active = null;
                 _atPrompt = false;
-                _input = _outputStart = null;
+                _resetPins = true;
                 break;
-            case EngineEvent.PromptStart when a == 0:
+            case EngineEvent.PromptStart when (EnginePrompt)a == EnginePrompt.Primary:
             case EngineEvent.InputStart or EngineEvent.OutputStart or EngineEvent.CommandEnd:
                 _marker = kind;
                 _argument = kind == EngineEvent.OutputStart ? Encoding.UTF8.GetString(data) : "";

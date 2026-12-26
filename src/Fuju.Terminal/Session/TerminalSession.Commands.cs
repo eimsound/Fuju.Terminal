@@ -12,7 +12,8 @@ public sealed partial class TerminalSession
     private EngineEvent? _marker;
     private string _argument = "";
     private int? _status;
-    private Anchor? _input, _outputStart;
+    private TerminalEngine.Pin _input, _outputStart, _prompt;
+    private bool _resetPins;
 
     /// <summary>Level of evidence for shell integration.</summary>
     public ShellIntegrationConfidence IntegrationConfidence => Observe(ref _confidence);
@@ -21,7 +22,15 @@ public sealed partial class TerminalSession
     /// <summary>True between a primary prompt or input marker and the start of output.</summary>
     public bool IsAtPrompt => Observe(ref _atPrompt);
     /// <summary>Command currently producing output.</summary>
-    public TerminalCommand? ActiveCommand => Observe(ref _active);
+    public TerminalCommand? ActiveCommand
+    {
+        get
+        {
+            Observe(ref _revision);
+            lock (_gate)
+                return _disposed == 0 ? CurrentCommand() : _active;
+        }
+    }
 
     /// <summary>Completed commands, oldest first. Retains at most 256 entries and one million characters.</summary>
     public IReadOnlyList<TerminalCommand> Commands
@@ -52,7 +61,7 @@ public sealed partial class TerminalSession
         }
     }
 
-    // A callback cannot query the engine. Stop at possible OSC terminators
+    // A callback cannot query the engine. Stop at parser-reported OSC boundaries
     // so the cursor belongs to the marker, even for several commands per read.
     private void Feed(ReadOnlySpan<byte> bytes)
     {
@@ -61,10 +70,20 @@ public sealed partial class TerminalSession
         SetUnread(!_focused);
         while (!bytes.IsEmpty)
         {
-            int i = bytes.IndexOfAny((byte)7, (byte)'\\');
-            int length = i < 0 ? bytes.Length : i + 1;
-            WriteWithAnchors(bytes[..length]);
-            bytes = bytes[length..];
+            _replyingToClipboard = false;
+            bytes = bytes[_engine.WriteUntilBoundary(bytes)..];
+            if (_size.Columns != _engine.Columns)
+            {
+                _size = _size with { Columns = _engine.Columns };
+                _dirty = true;
+            }
+            if (_resetPins)
+            {
+                _engine.Clear(ref _prompt);
+                _engine.Clear(ref _input);
+                _engine.Clear(ref _outputStart);
+                _resetPins = false;
+            }
             if (_marker is { } kind)
             {
                 _marker = null;
@@ -72,7 +91,7 @@ public sealed partial class TerminalSession
             }
         }
         if (_active != null)
-            RefreshCommand();
+            _dirty = true;
         CheckHold();
         Invalidate();
     }
@@ -85,85 +104,76 @@ public sealed partial class TerminalSession
             case EngineEvent.PromptStart:
             case EngineEvent.InputStart:
                 FinishCommand(null);
-                if (kind == EngineEvent.PromptStart || !_atPrompt)
+                // Fish redraws the same prompt on resize. A blank Enter instead moves to a new line.
+                if (!_atPrompt || (kind == EngineEvent.PromptStart &&
+                    Locate(_prompt)?.Row != _engine.Grid.History + _engine.Grid.Y))
                 {
+                    TrackCursor(ref _prompt);
                     _promptCount++;
                     _nextPrompt?.TrySetResult(_promptCount);
                     _nextPrompt = null;
                 }
                 _atPrompt = true;
-                _input = kind == EngineEvent.InputStart ? CursorAnchor() : null;
+                if (kind == EngineEvent.InputStart)
+                    TrackCursor(ref _input);
+                else
+                    _engine.Clear(ref _input);
                 break;
             case EngineEvent.OutputStart:
                 FinishCommand(null);
                 _atPrompt = false;
                 string command = _argument;
-                if (command.Length == 0 && _input != null)
+                if (command.Length == 0 && _input.IsSet)
                     command = UntilCursor(_input, out _).TrimEnd();
-                _input = null;
-                _outputStart = CursorAnchor();
+                _engine.Clear(ref _input);
+                TrackCursor(ref _outputStart);
                 _active = new(++_nextCommand, command, "", null, false);
                 break;
             case EngineEvent.CommandEnd:
                 _atPrompt = false;
-                _input = null;
+                _engine.Clear(ref _input);
                 FinishCommand(_status);
                 break;
         }
     }
 
-    private void RefreshCommand()
+    private TerminalCommand? CurrentCommand()
     {
-        if (_active == null || _outputStart == null || _outputStart.Alternate != Inspect(0).Alternate)
-            return;
+        if (_active == null || !_outputStart.IsSet || _outputStart.Alternate != _engine.Alternate)
+            return _active;
         var output = UntilCursor(_outputStart, out bool truncated);
-        _active = _active with { Output = output, Truncated = truncated || _active.Truncated };
-        _dirty = true;
+        return _active with { Output = output, Truncated = truncated };
     }
 
     private void FinishCommand(int? status)
     {
-        if (_active == null)
+        if (CurrentCommand() is not { } command)
             return;
-        RefreshCommand();
-        _commands.Enqueue(_active with { ExitCode = status });
-        _retained += _active.Command.Length + _active.Output.Length;
+        _commands.Enqueue(command with { ExitCode = status });
+        _retained += command.Command.Length + command.Output.Length;
         while (_retained > 1_000_000 || _commands.Count > 256)
         {
             var old = _commands.Dequeue();
             _retained -= old.Command.Length + old.Output.Length;
         }
         _active = null;
-        _outputStart = null;
+        _engine.Clear(ref _outputStart);
         _dirty = true;
     }
 
-    private Anchor CursorAnchor()
-    {
-        var frame = Inspect(0);
-        return new(frame, new(frame.Cursor.X, frame.History + frame.Cursor.Y));
-    }
-
-    private string UntilCursor(Anchor start, out bool truncated)
+    private string UntilCursor(in TerminalEngine.Pin start, out bool truncated)
     {
         const int limit = 65536;
-        var frame = Inspect(0);
-        int row = frame.History + frame.Cursor.Y, col = frame.Cursor.X - 1;
-        // In pending-wrap state the terminal holds the cursor on the
-        // occupied final cell until the following printable character.
-        if (frame.Cursor.X == _size.Columns - 1)
-        {
-            ref readonly var last = ref frame.Rows[frame.Cursor.Y].Cells[^1];
-            if (last.Scalar != 0 || last.Width == EngineWidth.SpacerTail)
-                col++;
-        }
+        var grid = _engine.Grid;
+        int row = grid.History + grid.Y, col = grid.X - 1 + grid.PendingWrap;
         if (col < 0)
         {
             row--;
             col = _size.Columns - 1;
         }
-        truncated = !Locate(start, frame.History);
-        TerminalPoint from = truncated ? new(0, 0) : start.Point;
+        var point = Locate(start);
+        truncated = !point.HasValue;
+        TerminalPoint from = point ?? new(0, 0);
         if (row < from.Row || (row == from.Row && col < from.Column))
             return "";
 

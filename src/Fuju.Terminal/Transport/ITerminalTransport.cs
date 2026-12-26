@@ -7,6 +7,21 @@ namespace Fuju.Terminal;
 /// <summary>A full-duplex byte connection. A session may read and write concurrently.</summary>
 public interface ITerminalTransport : IAsyncDisposable
 {
+    /// <summary>Unknown cell dimension, following the PTY window size convention.</summary>
+    const int UnknownPixels = 0;
+
+    /// <summary>Whether the peer accepts user input and replies.</summary>
+    bool CanWrite => true;
+
+    /// <summary>Whether the peer redraws its own screen when enlarged, as ConPTY does.</summary>
+    bool RedrawsOnResize => false;
+
+    /// <summary>Whether the peer reports process exit independently of EOF.</summary>
+    bool ReportsProcessExit => false;
+
+    /// <summary>Shell hooks supplied at launch, before any markers have arrived.</summary>
+    ShellIntegrationState ShellIntegrationState => ShellIntegrationState.Disabled;
+
     /// <summary>Completes with the remote exit status. Drain remaining output even after exit.</summary>
     Task<int> ExitCode { get; }
 
@@ -16,8 +31,8 @@ public interface ITerminalTransport : IAsyncDisposable
     /// <summary>Writes all input with backpressure. Cancellation may leave a prefix written.</summary>
     ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default);
 
-    /// <summary>Sets the terminal dimensions. Pass zero for unknown cell sizes in pixels.</summary>
-    ValueTask ResizeAsync(int cols, int rows, int cellWidth = 0, int cellHeight = 0,
+    /// <summary>Sets the terminal dimensions concurrently with reads and writes. Pass zero for unknown cell sizes in pixels.</summary>
+    ValueTask ResizeAsync(int cols, int rows, int cellWidth = UnknownPixels, int cellHeight = UnknownPixels,
         CancellationToken cancellationToken = default);
 }
 
@@ -68,10 +83,10 @@ public sealed class LocalPtyOptions
     public int Rows { get; init; } = 24;
 
     /// <summary>Initial cell width in pixels, or zero if unknown.</summary>
-    public int CellWidth { get; init; }
+    public int CellWidth { get; init; } = ITerminalTransport.UnknownPixels;
 
     /// <summary>Initial cell height in pixels, or zero if unknown.</summary>
-    public int CellHeight { get; init; }
+    public int CellHeight { get; init; } = ITerminalTransport.UnknownPixels;
 
     /// <summary>Whether to supply startup hooks. Defaults to automatic detection.</summary>
     public ShellIntegrationMode ShellIntegration { get; init; }

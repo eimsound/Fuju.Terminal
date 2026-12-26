@@ -32,8 +32,13 @@ public sealed class TerminalSessionOptions
     public TerminalResizePolicy ResizePolicy { get; init; }
     /// <summary>Accept text writes to the standard clipboard for asynchronous delivery to the host.</summary>
     public bool AllowClipboardWrite { get; init; }
-    /// <summary>Allow optional terminal queries such as device and cursor status reports.</summary>
-    public bool AllowQueries { get; init; }
+    internal bool? QueryPermission { get; private init; }
+    /// <summary>Allow device and cursor status replies. Defaults to enabled for StartLocal only.</summary>
+    public bool AllowQueries
+    {
+        get => QueryPermission ?? false;
+        init => QueryPermission = value;
+    }
 }
 
 /// <summary>Zero-based cell in the retained grid. Row zero is the oldest retained row.</summary>
@@ -66,10 +71,27 @@ public enum ShellIntegrationConfidence
 }
 
 /// <summary>An OSC 133 command with its retained plain text output. Exit status may be absent.</summary>
-public sealed record TerminalCommand(long Id, string Command, string Output, int? ExitCode, bool Truncated);
+public sealed record TerminalCommand(long Id, string Command, string Output, int? ExitCode, bool Truncated)
+{
+    /// <summary>Origin of the record. Any program may emit these markers, including with injected shell hooks.</summary>
+    public string Source => "OSC 133";
+}
 
-/// <summary>Latest OSC progress report. States 1 to 4 mean normal, error, indeterminate and paused.</summary>
-public sealed record TerminalProgress(int State, int Percent);
+/// <summary>Progress state reported by a terminal application.</summary>
+public enum TerminalProgressState
+{
+    /// <summary>Normal progress.</summary>
+    Normal = EngineProgress.Set,
+    /// <summary>The job reported an error.</summary>
+    Error = EngineProgress.Error,
+    /// <summary>The remaining amount is unknown.</summary>
+    Indeterminate = EngineProgress.Indeterminate,
+    /// <summary>The job is paused.</summary>
+    Paused = EngineProgress.Pause
+}
+
+/// <summary>Latest OSC progress report.</summary>
+public sealed record TerminalProgress(TerminalProgressState State, int Percent);
 
 /// <summary>Untrusted notification text supplied by the program.</summary>
 public sealed record TerminalNotification(string Title, string Body);

@@ -3,6 +3,7 @@ namespace Fuju.Terminal;
 public sealed partial class TerminalSession
 {
     private readonly List<Attachment> _views = [];
+    private Attachment? _colorSource;
     private bool _focused;
     private bool _timerPending, _forceCapture;
 
@@ -91,13 +92,44 @@ public sealed partial class TerminalSession
     {
         private int _pending;
         private volatile bool _detached;
-        internal Anchor? Top, First, Last;
-        private bool _rectangle;
+        private TerminalEngine.Pin _top, _drag;
+        private Range _selection, _match;
+
+        private struct Range
+        {
+            internal TerminalEngine.Pin First, Last;
+            internal bool Rectangle;
+        }
         internal Size? Measured;
         internal bool Focused;
         internal EngineFrame Frame { get; } = new();
         internal int CellWidth { get; private set; }
         internal int CellHeight { get; private set; }
+
+        // OSC queries have one reply per session. The first painted view
+        // supplies it until detached. Other views keep their own theme.
+        private uint[]? _palette;
+        private uint _foreground, _background, _cursor;
+        private bool _dark;
+
+        internal void SetColors(uint foreground, uint background, uint cursor, bool dark, ReadOnlySpan<uint> palette)
+        {
+            lock (owner._gate)
+            {
+                if (_detached || owner._disposed != 0)
+                    return;
+                _foreground = foreground;
+                _background = background;
+                _cursor = cursor;
+                _dark = dark;
+                palette.CopyTo(_palette ??= new uint[16]);
+                owner._colorSource ??= this;
+                if (owner._colorSource == this)
+                    ApplyColors();
+            }
+        }
+
+        private void ApplyColors() => owner._engine.SetColors(_foreground, _background, _cursor, _dark, _palette);
 
         internal void Wake()
         {
@@ -121,66 +153,84 @@ public sealed partial class TerminalSession
                 if (owner._engine.Held && !owner._forceCapture)
                     return false;
                 int offset = Math.Max(0, offsetFromBottom ?? 0);
-                if (offsetFromBottom == null && Top != null)
-                {
-                    var current = owner.Inspect(0);
-                    if (current.Alternate == Top.Alternate)
-                        offset = owner.Locate(Top, current.History) ? current.History - Top.Point.Row : current.History;
-                }
+                if (offsetFromBottom == null && _top.IsSet && !owner._engine.Alternate)
+                    offset = owner._engine.Grid.History - (owner.Locate(_top)?.Row ?? 0);
                 if (!owner._engine.Capture(Frame, Math.Max(0, offset), (ulong)Environment.TickCount64, owner._forceCapture))
                     return false;
                 CellWidth = owner._size.CellWidth;
                 CellHeight = owner._size.CellHeight;
                 if (!Frame.Alternate)
-                    Top = Frame.Top == Frame.History ? null : new(Frame, new(0, Frame.Top));
+                {
+                    if (Frame.Top == Frame.History)
+                        owner._engine.Clear(ref _top);
+                    else if (owner.Locate(_top)?.Row != Frame.Top)
+                        owner._engine.Track(ref _top, 0, Frame.Top);
+                }
                 return true;
             }
         }
 
+        internal bool CaptureRow(int row)
+        {
+            lock (owner._gate)
+                return Capture(Math.Max(0, owner._engine.Grid.History - row));
+        }
+
         internal TerminalSelection? Selection
+        {
+            get => ReadRange(in _selection);
+            set => SetRange(ref _selection, value);
+        }
+
+        internal TerminalSelection? Match
+        {
+            get => ReadRange(in _match);
+            set => SetRange(ref _match, value);
+        }
+
+        internal TerminalPoint? Drag
         {
             get
             {
                 lock (owner._gate)
-                {
-                    if (_detached || owner._disposed != 0 || First == null || Last == null)
-                        return null;
-                    var frame = owner.Inspect(0);
-                    if (frame.Alternate != First.Alternate)
-                        return null;
-                    int history = frame.History;
-                    if (owner.Locate(First, history) && owner.Locate(Last, history))
-                        return new(First.Point, Last.Point, _rectangle);
-                    First = Last = null;
-                    return null;
-                }
+                    return _detached || owner._disposed != 0 ? null : owner.Locate(_drag);
             }
             set
             {
                 lock (owner._gate)
-                {
-                    if (value == null || _detached || owner._disposed != 0)
-                    {
-                        First = Last = null;
-                        return;
-                    }
-                    First = Pin(value.Start);
-                    Last = Pin(value.End);
-                    _rectangle = value.Rectangle;
-                }
+                    Pin(ref _drag, value);
             }
         }
 
-        private Anchor? Pin(TerminalPoint point)
+        private TerminalSelection? ReadRange(in Range range)
         {
-            if ((uint)point.Column >= Frame.Columns || point.Row < 0)
+            lock (owner._gate)
+            {
+                if (!_detached && owner._disposed == 0 && range.First.IsSet &&
+                    owner.Locate(range.First) is { } start && owner.Locate(range.Last) is { } end)
+                    return new(start, end, range.Rectangle);
                 return null;
-            if ((uint)(point.Row - Frame.Top) < Frame.Rows.Length)
-                return new(Frame, point);
-            var current = owner.Inspect(0);
-            if (point.Row >= current.History + current.Rows.Length || point.Column >= current.Columns)
-                return null;
-            return new(owner.Inspect(Math.Max(0, current.History - point.Row)), point);
+            }
+        }
+
+        private void SetRange(ref Range range, TerminalSelection? value)
+        {
+            lock (owner._gate)
+            {
+                Pin(ref range.First, value?.Start);
+                Pin(ref range.Last, value?.End);
+                range.Rectangle = value?.Rectangle == true;
+            }
+        }
+
+        private void Pin(ref TerminalEngine.Pin pin, TerminalPoint? point)
+        {
+            if (_detached || owner._disposed != 0)
+                return;
+            if (point is { } p && Frame.Alternate == owner._engine.Alternate)
+                owner._engine.Track(ref pin, p.Column, p.Row);
+            else
+                owner._engine.Clear(ref pin);
         }
 
         internal string SelectedText(bool unwrap = true)
@@ -193,10 +243,10 @@ public sealed partial class TerminalSession
         {
             lock (owner._gate)
             {
-                if (_detached || owner._disposed != 0 || Pin(new(column, row)) is not { } anchor)
+                if (_detached || owner._disposed != 0 || Frame.Alternate != owner._engine.Alternate ||
+                    (uint)column >= owner._engine.Columns || row < 0)
                     return null;
-                return owner.Locate(anchor, owner.Inspect(0).History)
-                    ? owner._engine.Hyperlink(column, anchor.Point.Row) : null;
+                return owner._engine.Hyperlink(column, row);
             }
         }
 
@@ -214,7 +264,7 @@ public sealed partial class TerminalSession
         }
 
         internal Task SetSizeAsync(int columns, int rows, int cellWidth, int cellHeight) =>
-            owner.QueueOutputAsync(() =>
+            owner.QueueAsync(() =>
             {
                 if (_detached)
                     return null;
@@ -224,7 +274,7 @@ public sealed partial class TerminalSession
                 return owner.Measure();
             }, default);
 
-        internal Task SetFocusAsync(bool focused) => owner.QueueOutputAsync(() =>
+        internal Task SetFocusAsync(bool focused) => owner.QueueAsync(() =>
         {
             if (_detached)
                 return null;
@@ -235,7 +285,7 @@ public sealed partial class TerminalSession
         // Detach is synchronous. Observe failures from best-effort transport
         // updates, including shutdown racing the enqueue.
         private Task ReconcileAsync(Func<Output?> update) =>
-            ObserveCompletionAsync(owner.QueueOutputAsync(update, default));
+            ObserveCompletionAsync(owner.QueueAsync(update, default));
 
         public void Dispose()
         {
@@ -243,10 +293,21 @@ public sealed partial class TerminalSession
             {
                 if (_detached)
                     return;
+                if (owner._disposed == 0)
+                {
+                    Selection = Match = null;
+                    Drag = null;
+                    owner._engine.Clear(ref _top);
+                }
                 _detached = true;
                 owner._views.Remove(this);
                 if (owner._disposed == 0)
                 {
+                    if (owner._colorSource == this)
+                    {
+                        owner._colorSource = owner._views.Find(static view => view._palette != null);
+                        owner._colorSource?.ApplyColors();
+                    }
                     _ = ReconcileAsync(owner.UpdateFocus);
                     _ = ReconcileAsync(owner.Measure);
                 }

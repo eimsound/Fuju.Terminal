@@ -27,8 +27,8 @@ public sealed partial class TerminalSession
         try
         {
             return new(pty, options, new(process.Columns, process.Rows,
-                process.CellWidth > 0 ? process.CellWidth : options.CellWidth,
-                process.CellHeight > 0 ? process.CellHeight : options.CellHeight));
+                process.CellWidth != ITerminalTransport.UnknownPixels ? process.CellWidth : options.CellWidth,
+                process.CellHeight != ITerminalTransport.UnknownPixels ? process.CellHeight : options.CellHeight));
         }
         catch
         {
@@ -39,7 +39,7 @@ public sealed partial class TerminalSession
 
     private sealed class StreamTransport(Stream stream, bool writable, bool leaveOpen) : ITerminalTransport
     {
-        internal bool Writable { get; } = writable;
+        public bool CanWrite { get; } = writable;
         public Task<int> ExitCode => Task.FromResult(0);
 
         public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken) =>

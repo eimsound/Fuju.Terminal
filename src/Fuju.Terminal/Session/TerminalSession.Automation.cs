@@ -30,7 +30,7 @@ public sealed partial class TerminalSession
         string result = "";
         await QueueAsync(() =>
         {
-            int last = Inspect(0).History + _size.Rows - 1;
+            int last = _engine.Grid.History + _size.Rows - 1;
             ValidatePoint(selection.Start, last);
             ValidatePoint(selection.End, last);
             result = Select(selection, unwrap);

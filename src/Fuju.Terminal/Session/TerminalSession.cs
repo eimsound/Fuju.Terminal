@@ -10,6 +10,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     private readonly TerminalSessionOptions _options;
     private readonly ITerminalTransport? _transport;
     private readonly TerminalEngine _engine;
+    private readonly bool _allowQueries;
     private readonly Lock _gate = new();
     private readonly CancellationTokenSource _stop = new();
     private readonly Channel<Job> _jobs = Channel.CreateBounded<Job>(new BoundedChannelOptions(32)
@@ -21,7 +22,10 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     private const int OutputSlots = 8;
     private readonly SemaphoreSlim _inputs = new(OutputSlots, OutputSlots);
     private int _pendingReplies;
-    private readonly Channel<Output> _output = Channel.CreateBounded<Output>(new BoundedChannelOptions(2 * OutputSlots)
+    // One reserved notification holds the latest focus state while the peer stalls.
+    private static readonly Output FocusNotice = new([]);
+    private Output? _pendingFocus;
+    private readonly Channel<Output> _output = Channel.CreateBounded<Output>(new BoundedChannelOptions(2 * OutputSlots + 1)
     {
         SingleReader = true, SingleWriter = true
     });
@@ -79,13 +83,16 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     private TerminalSession(ITerminalTransport? transport, TerminalSessionOptions options, Size? initial)
     {
         _options = options;
+        _allowQueries = options.QueryPermission ?? initial.HasValue;
         _size = initial ?? new(_options.Columns, _options.Rows, _options.CellWidth, _options.CellHeight);
         _size.Validate();
         _transport = transport;
         _engine = new(_size.Columns, _size.Rows, _size.CellWidth, _size.CellHeight,
             _options.HistoryLines, _options.HistoryBytes, _options.ImageBytes, Effect);
         _running = transport != null;
-        if (transport is LocalPty { ShellIntegrationState: ShellIntegrationState.Injected })
+        if (transport?.RedrawsOnResize == true)
+            _engine.SetPullHistory(false);
+        if (transport?.ShellIntegrationState == ShellIntegrationState.Injected)
             _confidence = ShellIntegrationConfidence.Injected;
         _executor = Start(ExecuteAsync);
         _writer = Start(WriteAsync);
@@ -103,7 +110,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     /// <summary>Whether program input is accepted.</summary>
     public bool CanWrite => IsRunning && Writable;
 
-    private bool Writable => _running && _transport is not StreamTransport { Writable: false } && _disposed == 0;
+    private bool Writable => _running && _transport?.CanWrite == true && _disposed == 0;
 
     /// <summary>Completes after output has been drained and exit observed. Faults on read failure.</summary>
     public Task Completion => _reader;
@@ -166,7 +173,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     /// <summary>Set the grid and cell dimensions explicitly.</summary>
     public Task ResizeAsync(int columns, int rows, int cellWidth = 8, int cellHeight = 16,
         CancellationToken cancellationToken = default) =>
-        QueueOutputAsync(() => Resize(new(columns, rows, cellWidth, cellHeight)), cancellationToken);
+        QueueAsync(() => Resize(new(columns, rows, cellWidth, cellHeight)), cancellationToken);
 
     private Output? Resize(Size size)
     {
@@ -245,9 +252,35 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
                     output = job.Run!();
                     Publish();
                 }
-                if (output is { Data.Length: not 0 } or { Data: null })
+                if (output is { Data: null, Size: var size })
                 {
-                    if (!reserved || !_output.Writer.TryWrite(output with { Job = job }))
+                    // Resize is transport control, independent of the ordered byte stream.
+                    using var pending = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, job.Token);
+                    var resize = _transport!.ResizeAsync(size.Columns, size.Rows, size.CellWidth, size.CellHeight, pending.Token);
+                    await WaitOrCancelAsync(resize.AsTask(), _stop.Token).ConfigureAwait(false);
+                    job.Done.TrySetResult();
+                }
+                else if (!reserved && output is { Data: not null })
+                {
+                    // Commit local focus even while a paste blocks the writer.
+                    // Superseded reports need no write. The final caller still
+                    // observes any error from delivering its focus sequence.
+                    lock (_gate)
+                    {
+                        if (_pendingFocus == null && output.Data.Length == 0)
+                            job.Done.TrySetResult();
+                        else
+                        {
+                            if (_pendingFocus == null && !_output.Writer.TryWrite(FocusNotice))
+                                throw new InvalidOperationException("Missing focus notification slot.");
+                            _pendingFocus?.Job?.Done.TrySetResult();
+                            _pendingFocus = output with { Job = job };
+                        }
+                    }
+                }
+                else if (output is { Data.Length: not 0 })
+                {
+                    if (!_output.Writer.TryWrite(output with { Job = job }))
                         throw new InvalidOperationException("Missing terminal output reservation.");
                     reserved = false;
                 }
@@ -296,7 +329,17 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         await foreach (var output in _output.Reader.ReadAllAsync().ConfigureAwait(false))
         {
             var job = output.Job;
-            if (job == null)
+            var data = output.Data;
+            if (ReferenceEquals(output, FocusNotice))
+            {
+                lock (_gate)
+                {
+                    data = _pendingFocus!.Data;
+                    job = _pendingFocus.Job;
+                    _pendingFocus = null;
+                }
+            }
+            else if (job == null)
                 Interlocked.Decrement(ref _pendingReplies);
             else
                 _inputs.Release();
@@ -304,15 +347,9 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
             {
                 using var pending = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, job?.Token ?? default);
                 pending.Token.ThrowIfCancellationRequested();
-                if (output.Data is { } data)
+                if (data is { Length: > 0 })
                     await WaitOrCancelAsync(_transport!.WriteAsync(data, pending.Token).AsTask(), _stop.Token)
                         .ConfigureAwait(false);
-                else
-                {
-                    var s = output.Size;
-                    var resize = _transport!.ResizeAsync(s.Columns, s.Rows, s.CellWidth, s.CellHeight, pending.Token);
-                    await WaitOrCancelAsync(resize.AsTask(), _stop.Token).ConfigureAwait(false);
-                }
                 job?.Done.TrySetResult();
             }
             catch (OperationCanceledException e) { job?.Done.TrySetCanceled(e.CancellationToken); }
@@ -322,20 +359,36 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
 
     private async Task PumpAsync()
     {
-        var buffer = new byte[16384];
+        using var drain = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        var reader = DrainAsync(drain);
         try
         {
-            int count;
-            while ((count = await WaitOrCancelAsync(_transport!.ReadAsync(buffer, _stop.Token).AsTask(),
-                _stop.Token).ConfigureAwait(false)) != 0)
-                await FeedAsync(buffer.AsMemory(0, count), _stop.Token).ConfigureAwait(false);
-            int code = await WaitOrCancelAsync(_transport.ExitCode, _stop.Token).ConfigureAwait(false);
+            var exit = _transport!.ExitCode;
+            if (!_transport.ReportsProcessExit || await Task.WhenAny(exit, reader).ConfigureAwait(false) == reader)
+                await reader.ConfigureAwait(false);
+            int code = await WaitOrCancelAsync(exit, _stop.Token).ConfigureAwait(false);
             lock (_gate)
+            {
                 _exitCode = code;
+                _running = false;
+                _dirty = true;
+                Publish();
+                Invalidate();
+            }
+            // A disowned descendant can keep the slave open indefinitely.
+            // Drain queued output, then stop after an idle interval.
+            if (!reader.IsCompleted)
+                drain.CancelAfter(DrainIdle);
+            await reader.ConfigureAwait(false);
         }
         catch (Exception) when (_disposed != 0) { }
         finally
         {
+            if (!reader.IsCompleted)
+            {
+                await drain.CancelAsync().ConfigureAwait(false);
+                await ObserveCompletionAsync(reader).ConfigureAwait(false);
+            }
             lock (_gate)
             {
                 _running = false;
@@ -346,6 +399,29 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
                 Publish();
                 Invalidate();
             }
+        }
+    }
+
+    // Ours: allow queued PTY output to arrive without waiting forever for disowned descendants.
+    private static readonly TimeSpan DrainIdle = TimeSpan.FromMilliseconds(150);
+
+    private async Task DrainAsync(CancellationTokenSource drain)
+    {
+        byte[] buffer = new byte[16384];
+        while (true)
+        {
+            int count;
+            try
+            {
+                count = await WaitOrCancelAsync(_transport!.ReadAsync(buffer, drain.Token).AsTask(),
+                    drain.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (drain.IsCancellationRequested) { return; }
+            if (count == 0)
+                return;
+            await FeedAsync(buffer.AsMemory(0, count), _stop.Token).ConfigureAwait(false);
+            if (!_running)
+                drain.CancelAfter(DrainIdle);
         }
     }
 
@@ -396,6 +472,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
                     _unknown.Writer.TryComplete();
                     _writes.Writer.TryComplete();
                     _views.Clear();
+                    _colorSource = null;
                     _engine.Dispose();
                     _dirty = true;
                     Publish();

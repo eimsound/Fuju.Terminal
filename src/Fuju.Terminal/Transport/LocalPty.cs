@@ -29,6 +29,9 @@ public sealed class LocalPty : ITerminalTransport
         : (OperatingSystem.IsMacOS() || (OperatingSystem.IsLinux() && !OperatingSystem.IsAndroid()))
           && !OperatingSystem.IsBrowser() && UnixPty.IsAvailable;
 
+    bool ITerminalTransport.RedrawsOnResize => OperatingSystem.IsWindows();
+    bool ITerminalTransport.ReportsProcessExit => true;
+
     /// <summary>The child process identifier.</summary>
     public int ProcessId => _backend.ProcessId;
 
@@ -49,7 +52,14 @@ public sealed class LocalPty : ITerminalTransport
         bool windows = OperatingSystem.IsWindows();
         var env = new Dictionary<string, string>(windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (DictionaryEntry item in Environment.GetEnvironmentVariables())
-            env[(string)item.Key] = (string)item.Value!;
+        {
+            string key = (string)item.Key;
+            if (key is "TERM_PROGRAM" or "TERM_PROGRAM_VERSION" or "WT_SESSION" or "WT_PROFILE_ID" or
+                "VTE_VERSION" or "GHOSTTY_RESOURCES_DIR" or "WEZTERM_PANE" or "WEZTERM_UNIX_SOCKET" ||
+                key.StartsWith("KITTY_", StringComparison.Ordinal))
+                continue;
+            env[key] = (string)item.Value!;
+        }
         if (!windows)
             env["TERM"] = "xterm-256color";
         foreach (var (key, value) in options.Environment)
@@ -153,7 +163,8 @@ public sealed class LocalPty : ITerminalTransport
     }
 
     /// <inheritdoc/>
-    public ValueTask ResizeAsync(int cols, int rows, int cellWidth = 0, int cellHeight = 0,
+    public ValueTask ResizeAsync(int cols, int rows, int cellWidth = ITerminalTransport.UnknownPixels,
+        int cellHeight = ITerminalTransport.UnknownPixels,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

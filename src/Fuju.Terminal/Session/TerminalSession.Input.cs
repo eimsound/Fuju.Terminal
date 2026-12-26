@@ -34,7 +34,12 @@ public sealed partial class TerminalSession
     }
 
     private static EngineMods Mods(KeyModifiers m) =>
-        (EngineMods)(((int)m & 15) | (((int)m >> 4) & 48));
+        ((m & KeyModifiers.Control) != 0 ? EngineMods.Control : 0) |
+        ((m & KeyModifiers.Shift) != 0 ? EngineMods.Shift : 0) |
+        ((m & KeyModifiers.Alt) != 0 ? EngineMods.Alt : 0) |
+        ((m & KeyModifiers.Meta) != 0 ? EngineMods.Super : 0) |
+        ((m & KeyModifiers.CapsLock) != 0 ? EngineMods.CapsLock : 0) |
+        ((m & KeyModifiers.NumLock) != 0 ? EngineMods.NumLock : 0);
 
     // Contiguous ranges shared by the two physical key tables.
     private static EngineKey PhysicalKey(KeyCode key) => key switch
