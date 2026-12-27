@@ -122,7 +122,9 @@ internal sealed class WindowsPty : PtyBackend
             if (Kernel.UpdateAttribute(list, 0, pseudoConsoleAttribute, _console, (nuint)sizeof(nint), null, null) == 0)
                 throw new Win32Exception(Marshal.GetLastSystemError());
 
-            var startup = new StartupInfoEx { Size = sizeof(StartupInfoEx), Attributes = list };
+            // Explicit null handles keep the child on ConPTY even when the host's streams are redirected.
+            const uint startfUseStdHandles = 0x100;
+            var startup = new StartupInfoEx { Size = sizeof(StartupInfoEx), Flags = startfUseStdHandles, Attributes = list };
             ProcessInfo process;
             const uint extendedStartupInfo = 0x80000, unicodeEnvironment = 0x400;
             fixed (char* cmd = (command.ToString() + "\0").ToCharArray(), block = variables.ToString(), dir = cwd)
@@ -218,7 +220,8 @@ internal sealed class WindowsPty : PtyBackend
     {
         internal int Size;
         private nint _reserved, _desktop, _title;
-        private uint _x, _y, _width, _height, _cols, _rows, _fill, _flags;
+        private uint _x, _y, _width, _height, _cols, _rows, _fill;
+        internal uint Flags;
         private ushort _show, _reservedBytes;
         private nint _reservedData, _input, _output, _error;
         internal void* Attributes;
