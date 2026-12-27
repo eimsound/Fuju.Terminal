@@ -46,23 +46,36 @@ sha() {
     if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
 }
 mkdir -p "$cache"
+work=$(mktemp -d "$cache/build.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 src=$cache/$rev-$(sha ghostty.patch)
 if [ ! -d "$src" ]; then
     archive=$cache/ghostty.tar.gz
     if [ ! -f "$archive" ] || [ "$(sha "$archive")" != "$digest" ]; then
-        curl -fLsS --retry 3 "https://codeload.github.com/ghostty-org/ghostty/tar.gz/$rev" -o "$archive.tmp"
-        [ "$(sha "$archive.tmp")" = "$digest" ] || { echo "Ghostty checksum mismatch" >&2; exit 1; }
-        mv "$archive.tmp" "$archive"
+        curl -fLsS --retry 3 "https://codeload.github.com/ghostty-org/ghostty/tar.gz/$rev" -o "$work/archive"
+        [ "$(sha "$work/archive")" = "$digest" ] || { echo "Ghostty checksum mismatch" >&2; exit 1; }
+        mv "$work/archive" "$archive"
     fi
-    stage=$(mktemp -d "$cache/unpack.XXXXXX")
+    stage=$work/unpack
+    mkdir "$stage"
     tar xf "$archive" --strip-components=1 -C "$stage"
     patch -d "$stage" -p1 <ghostty.patch
     echo 1.1.0 >"$stage/LIB_VERSION"
-    mv "$stage" "$src"
+    # A concurrent build can publish first. Never move a second tree inside it.
+    python3 - "$stage" "$src" <<'PY'
+import errno, os, sys
+try:
+    os.rename(sys.argv[1], sys.argv[2])
+except OSError as error:
+    if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+        raise
+PY
 fi
 bindings=../src/Fuju.Terminal/Engine/EngineNative.g.cs
-generated=$(mktemp "$cache/bindings.XXXXXX")
-trap 'rm -f "$generated"' EXIT
+generated=$work/bindings
 python3 bindings.py "$src/include" >"$generated"
 if [ "$target" = --generate ]; then
     cat "$generated" >"$bindings"
@@ -96,15 +109,18 @@ compile() {
         *) zig cc -target "$triple" -mcpu="$cpu" -fPIC "$@" ;;
     esac
 }
-compile terminal
 set -- "$build/terminal.o"
 case "$target" in
     *-linux-gnu|*-apple-darwin)
+        compile terminal
         compile pty
         set -- "$@" "$build/pty.o" ;;
+    *-msvc) compile terminal ;;
+    *) compile terminal -DFUJU_PTY_STUBS ;;
 esac
 # Zig stores absolute paths as archive member names. Repack with basenames.
-objects=$(mktemp -d "$build/objects.XXXXXX")
+objects=$work/objects
+mkdir "$objects"
 (
     cd "$objects"
     zig ar x "$build/lib/$ziglib"
@@ -121,16 +137,25 @@ objects=$(mktemp -d "$build/objects.XXXXXX")
             copy=llvm-objcopy-19
         fi
         "$nm" --defined-only --extern-only wuffs-*.o* >definitions
-        awk '$3 ~ /wuffs/ {print $3, "fuju_terminal_" $3}' definitions >names
-        test -s names
+        awk 'NF == 3 && $3 ~ /wuffs/ {print $3}' definitions >symbols
+        test -s symbols
         runtime=
-        # MSVC rejects a weak compiler-rt helper whose default differs from another
-        # library's, such as Rust's compiler_builtins in Fuju's native library.
-        # Keep Zig's runtime private to the Zig objects.
-        if [ "$target" = x86_64-pc-windows-msvc ]; then
-            runtime=compiler_rt.obj
-            "$nm" --defined-only --extern-only "$runtime" | awk '{print $3, "fuju_terminal_" $3}' >>names
+        # Mach-O private externals and COFF weak defaults can collide with
+        # compiler helpers in other static libraries.
+        case "$target" in
+            *-msvc) runtime=compiler_rt.obj ;;
+            *-apple-*) runtime=compiler_rt.o ;;
+        esac
+        if [ -n "$runtime" ]; then
+            "$nm" --defined-only --extern-only "$runtime" >definitions
+            awk 'NF == 3 {print $3}' definitions >>symbols
         fi
+        awk -v target="$target" '{
+            name = $1
+            if (target ~ /-apple-/ && name ~ /^_/) sub(/^_/, "_fuju_terminal_", name)
+            else name = "fuju_terminal_" name
+            print $1, name
+        }' symbols >names
         for object in wuffs-*.o* ghostty-*.o* $runtime; do
             "$copy" --redefine-syms=names "$object"
         done
@@ -142,12 +167,11 @@ objects=$(mktemp -d "$build/objects.XXXXXX")
     esac
     mv "$lib" "$out/$lib"
 )
-rm -rf "$objects"
 : >"$out/linker-args.txt"
 for arg in $args; do echo "$arg" >>"$out/linker-args.txt"; done
 case "$target" in
     *-android)
-        echo '{ global: fuju_*; local: *; };' >"$build/exports.map"
+        echo '{ global: fuju_vt_*; fuju_pty_*; local: *; };' >"$build/exports.map"
         # Arguments are the fixed linker tokens declared in the target table.
         # shellcheck disable=SC2086
         "$cc" -shared -Wl,--no-undefined,--gc-sections,-z,max-page-size=16384,-soname,libfuju_terminal.so \

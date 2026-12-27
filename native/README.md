@@ -52,7 +52,7 @@ bridge ABI or updating Ghostty, run `sh native/build.sh --generate` and commit
 the result. `bindings.py` uses Zig's Clang and the Python standard library to
 read the exported functions, callback, records and constants from `terminal.c`
 and the pinned headers. `pty_api.h` defines the PTY imports, dimensions and transfer
-results as well as the stubs for the untrimmed WebAssembly import table. Normal .NET
+results as well as stubs for Android, linux-bionic, iOS and WebAssembly. Normal .NET
 builds use the checked-in bindings directly.
 
 The patch selects the static library without configuring app and test targets.
@@ -64,7 +64,8 @@ implementation and Ghostty's minimal C headers, with the Windows byte-swap
 declarations. The host supplies calloc and free. Ghostty's hidden fallback
 definitions would intercept allocation by the bridge. Windows system libraries
 are passed at final link time. The build prefixes Wuffs
-symbols in the decoder and its callers to isolate other static copies.
+symbols in the decoder and its callers to isolate other static copies. On Apple
+platforms and Windows it also prefixes Zig's compiler runtime symbols.
 
 Kitty images use the bundled Wuffs decoder. Only direct data is enabled.
 On the web the caller supplies animation time, so the build enables Kitty on
@@ -84,9 +85,9 @@ representation. The two integer fields and byte spans have the following meaning
 | --- | --- | --- |
 | Writeback, Title, WorkingDirectory | | PTY bytes, title or OSC 7 value |
 | RenderHold | held | |
-| PromptStart, InputStart | prompt kind for PromptStart | |
-| OutputStart | | decoded command |
-| CommandEnd | exit code, code present | error text |
+| PromptStart, InputStart | prompt kind for PromptStart | empty, OSC 133 `aid` |
+| OutputStart | | decoded command, OSC 133 `aid` |
+| CommandEnd | exit code, code present | error text, OSC 133 `aid` |
 | UnknownOsc, UnknownApc | truncated, OSC ended with BEL | content up to 2048 bytes |
 | ClipboardWrite | location, item count (zero clears) | decoded data, MIME |
 | ClipboardRead | location | requested MIME |

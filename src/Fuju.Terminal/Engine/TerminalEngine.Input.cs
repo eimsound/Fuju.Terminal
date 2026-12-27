@@ -11,16 +11,17 @@ internal sealed unsafe partial class TerminalEngine
         uint unshifted = 0, EngineMods consumed = default, bool composing = false)
     {
         using var call = new Call(this);
+        byte[] buffer = _buffer;
         fixed (byte* input = text)
         {
             while (true)
             {
-                fixed (byte* output = _buffer)
+                fixed (byte* output = buffer)
                 {
                     int result = EngineNative.Key(_handle, key, action, mods, consumed, unshifted,
-                        composing ? 1 : 0, input, (nuint)text.Length, output, (nuint)_buffer.Length, out var len);
-                    if (!Retry(result, len))
-                        return _buffer.AsSpan(0, checked((int)len));
+                        composing ? 1 : 0, input, (nuint)text.Length, output, (nuint)buffer.Length, out var len);
+                    if (!Retry(result, len, ref buffer))
+                        return buffer.AsSpan(0, checked((int)len));
                 }
             }
         }
@@ -60,19 +61,25 @@ internal sealed unsafe partial class TerminalEngine
     {
         using var call = new Call(this);
         // ghostty_paste_encode sanitizes in place.
-        if (_paste.Length < text.Length)
-            _paste = new byte[text.Length];
-        text.CopyTo(_paste);
-        fixed (byte* input = _paste)
+        byte[] paste = _paste;
+        if (paste.Length < text.Length)
+        {
+            paste = new byte[text.Length];
+            if (paste.Length <= MaxRetainedBytes)
+                _paste = paste;
+        }
+        text.CopyTo(paste);
+        byte[] buffer = _buffer;
+        fixed (byte* input = paste)
         {
             while (true)
             {
-                fixed (byte* output = _buffer)
+                fixed (byte* output = buffer)
                 {
                     int result = EngineNative.Paste(_handle, input, (nuint)text.Length,
-                        output, (nuint)_buffer.Length, out var len);
-                    if (!Retry(result, len))
-                        return _buffer.AsSpan(0, checked((int)len));
+                        output, (nuint)buffer.Length, out var len);
+                    if (!Retry(result, len, ref buffer))
+                        return buffer.AsSpan(0, checked((int)len));
                 }
             }
         }

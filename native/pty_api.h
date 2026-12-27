@@ -1,5 +1,5 @@
 // One declaration per entry point, shared by the Unix implementation,
-// the managed binding generator and the untrimmed WebAssembly import table.
+// the managed binding generator and targets without a Unix PTY.
 #include <stdint.h>
 
 typedef struct {
@@ -23,7 +23,11 @@ typedef enum {
     PTY_STATUS_ERROR
 } PtyStatus;
 
-#ifdef __EMSCRIPTEN__
+#ifndef API
+#define API __attribute__((visibility("default")))
+#endif
+
+#if defined(__EMSCRIPTEN__) || defined(FUJU_PTY_STUBS)
 #define UNAVAILABLE { __builtin_trap(); }
 #define UNSUPPORTED { return 0; }
 #else
@@ -31,15 +35,15 @@ typedef enum {
 #define UNSUPPORTED ;
 #endif
 
-int fuju_pty_available(void) UNSUPPORTED
-int fuju_pty_executable(const char *path) UNSUPPORTED
-int fuju_pty_start(const char *path, char *const argv[], char *const env[], const char *cwd,
-                   const PtySize *size, int *master, int *wake_read, int *wake_write, int *child) UNAVAILABLE
-int fuju_pty_resize(int fd, const PtySize *size) UNAVAILABLE
-PtyTransfer fuju_pty_transfer(int fd, uint8_t *data, int count, int writing, int *result) UNAVAILABLE
-PtyStatus fuju_pty_poll(int fd, int wake, int interests, int *result) UNAVAILABLE
-void fuju_pty_wake(int fd) UNAVAILABLE
-PtyStatus fuju_pty_wait(int pid, int *result) UNAVAILABLE
-void fuju_pty_reap(int pid) UNAVAILABLE
-void fuju_pty_stop(int pid, int force) UNAVAILABLE
-void fuju_pty_close(int fd, int wake_read, int wake_write) UNAVAILABLE
+API int fuju_pty_available(void) UNSUPPORTED
+API int fuju_pty_executable(const char *path) UNSUPPORTED
+API int fuju_pty_start(const char *path, char *const argv[], char *const env[], const char *cwd,
+                       const PtySize *size, int *master, int *wake_read, int *wake_write, int *child) UNAVAILABLE
+API int fuju_pty_resize(int fd, const PtySize *size) UNAVAILABLE
+API PtyTransfer fuju_pty_transfer(int fd, uint8_t *data, int count, int writing, int *result) UNAVAILABLE
+API PtyStatus fuju_pty_poll(int fd, int wake, int interests, int *result) UNAVAILABLE
+API void fuju_pty_wake(int fd) UNAVAILABLE
+API PtyStatus fuju_pty_wait(int pid, int *result) UNAVAILABLE
+API void fuju_pty_reap(int pid) UNAVAILABLE
+API void fuju_pty_stop(int pid, int force) UNAVAILABLE
+API void fuju_pty_close(int fd, int wake_read, int wake_write) UNAVAILABLE

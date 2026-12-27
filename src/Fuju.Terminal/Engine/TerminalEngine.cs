@@ -23,6 +23,7 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
     private bool _busy;
     private EngineFrame? _last;
     private int _offset;
+    private const int MaxRetainedBytes = 64 * 1024;
     private byte[] _buffer = new byte[256];
 
     private readonly HashSet<nint> _pins = [];
@@ -41,13 +42,22 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(historyBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(imageBytes);
         _callback = callback;
-        _context = GCHandle.Alloc(this, GCHandleType.Weak);
-        Check(EngineNative.New(out _handle, EngineNative.Callback(&Dispatch), GCHandle.ToIntPtr(_context),
-            (ushort)columns, (ushort)rows, (uint)cellWidth, (uint)cellHeight, (nuint)historyLines,
-            (nuint)historyBytes, (ulong)imageBytes));
-        Check(EngineNative.Grid(_handle, out var grid));
-        Grid = grid;
-        Rows = rows;
+        try
+        {
+            _context = GCHandle.Alloc(this, GCHandleType.Weak);
+            Check(EngineNative.New(out _handle, EngineNative.Callback(&Dispatch), GCHandle.ToIntPtr(_context),
+                (ushort)columns, (ushort)rows, (uint)cellWidth, (uint)cellHeight, (nuint)historyLines,
+                (nuint)historyBytes, (ulong)imageBytes));
+            Check(EngineNative.Grid(_handle, out var grid));
+            Grid = grid;
+            Rows = rows;
+        }
+        catch
+        {
+            Release();
+            GC.SuppressFinalize(this);
+            throw;
+        }
     }
 
     ~TerminalEngine() => Release();
@@ -196,8 +206,14 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
 
     private void Untrack(ref Pin pin)
     {
+        if (_handle == 0)
+        {
+            pin = default;
+            return;
+        }
         if (pin.IsSet && _pins.Remove(pin.Handle))
             EngineNative.Untrack(pin.Handle);
+        GC.KeepAlive(this);
         pin = default;
     }
 
@@ -216,7 +232,7 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
     {
         using var call = new Call(this);
         column = row = 0;
-        return pin.IsSet && pin.Alternate == Alternate &&
+        return pin.IsSet && pin.Alternate == Alternate && _pins.Contains(pin.Handle) &&
             EngineNative.Locate(pin.Handle, out column, out row) != 0;
     }
 
@@ -312,28 +328,31 @@ internal sealed unsafe partial class TerminalEngine : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(x2);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(x2, ushort.MaxValue);
         ArgumentOutOfRangeException.ThrowIfNegative(y2);
+        byte[] buffer = _buffer;
         while (true)
         {
-            fixed (byte* data = _buffer)
+            fixed (byte* data = buffer)
             {
                 nuint len;
                 int result = area == EngineNative.AreaHyperlink
-                    ? EngineNative.Hyperlink(_handle, (ushort)x, y, data, (nuint)_buffer.Length, out len)
+                    ? EngineNative.Hyperlink(_handle, (ushort)x, y, data, (nuint)buffer.Length, out len)
                     : EngineNative.Text(_handle, area, (ushort)x, y, (ushort)x2, y2, rect ? 1 : 0,
-                        unwrap ? 1 : 0, data, (nuint)_buffer.Length, out len);
+                        unwrap ? 1 : 0, data, (nuint)buffer.Length, out len);
                 if (result == EngineNative.NoValue)
                     return string.Empty;
-                if (!Retry(result, len))
+                if (!Retry(result, len, ref buffer))
                     return Encoding.UTF8.GetString(data, checked((int)len));
             }
         }
     }
 
-    private bool Retry(int result, nuint length)
+    private bool Retry(int result, nuint length, ref byte[] buffer)
     {
-        if (result == EngineNative.OutOfSpace && length > (nuint)_buffer.Length)
+        if (result == EngineNative.OutOfSpace && length > (nuint)buffer.Length)
         {
-            _buffer = new byte[checked((int)length)];
+            buffer = new byte[checked((int)length)];
+            if (buffer.Length <= MaxRetainedBytes)
+                _buffer = buffer;
             return true;
         }
         Check(result);

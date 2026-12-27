@@ -226,6 +226,38 @@ public sealed class TerminalEngineTests
         byte* extra, nuint extraSize, nint request) => 0;
 
     [TestMethod]
+    public unsafe void TheBridgeRejectsNegativeOffsetsAndUnknownTextAreas()
+    {
+        Assert.AreEqual(EngineNative.Success, EngineNative.New(out nint handle, EngineNative.Callback(&Ignore), 0,
+            12, 2, 8, 16, 100, 1 << 20, 0));
+        try
+        {
+            Assert.AreEqual(EngineNative.InvalidValue, EngineNative.Capture(handle, -1, 0, 1, 0, out var frame));
+            Assert.IsTrue(frame == null);
+            Assert.AreEqual(EngineNative.InvalidValue,
+                EngineNative.Text(handle, -1, 0, 0, 0, 0, 0, 0, null, 0, out _));
+        }
+        finally
+        {
+            EngineNative.Free(handle);
+        }
+    }
+
+    [TestMethod]
+    public void LocateRejectsForeignPinsAndCopiesOfClearedPins()
+    {
+        using var owner = new TerminalEngine(12, 2);
+        using var other = new TerminalEngine(12, 2);
+        var pin = new TerminalEngine.Pin();
+        owner.Track(ref pin, 1, 0);
+        var copy = pin;
+        Assert.IsTrue(owner.Locate(copy, out _, out _));
+        Assert.IsFalse(other.Locate(copy, out _, out _));
+        owner.Clear(ref pin);
+        Assert.IsFalse(owner.Locate(copy, out _, out _));
+    }
+
+    [TestMethod]
     public void CallbacksCannotClearPinsButDisposedEnginesIgnoreThem()
     {
         var pin = new TerminalEngine.Pin();
@@ -256,6 +288,23 @@ public sealed class TerminalEngineTests
         byte[] input = "a\eb"u8.ToArray();
         Assert.IsTrue(engine.EncodePaste(input).SequenceEqual("\e[200~a b\e[201~"u8));
         Assert.IsTrue(input.AsSpan().SequenceEqual("a\eb"u8));
+    }
+
+    [TestMethod]
+    public void OversizedPastesAndTextQueriesPreserveTheWarmBuffer()
+    {
+        using var engine = new TerminalEngine(256, 4);
+        const int limit = 64 * 1024;
+        var input = new byte[limit + 1];
+        input.AsSpan().Fill((byte)'x');
+        var warm = engine.EncodePaste(input.AsSpan(0, limit));
+        Assert.IsTrue(engine.EncodePaste(input).SequenceEqual(input));
+        Assert.IsTrue(warm.Overlaps(engine.EncodePaste("small"u8)));
+
+        engine.Write(input);
+        Assert.AreEqual(input.Length, engine.ScreenText(includeHistory: true).Length);
+        Assert.IsTrue(warm.Overlaps(engine.EncodePaste("small"u8)));
+        Allocations.AssertNone(64, _ => engine.EncodePaste(input.AsSpan(0, 512)));
     }
 
     [TestMethod]

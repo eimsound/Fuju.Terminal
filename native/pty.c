@@ -25,13 +25,16 @@
 #include <sys/syscall.h>
 #endif
 
-#define API __attribute__((visibility("default")))
-
 static int set_flags(int fd, int nonblocking)
 {
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
         return -1;
-    return nonblocking ? fcntl(fd, F_SETFL, O_NONBLOCK) : 0;
+    if (!nonblocking)
+        return 0;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0)
+        return -1;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
 // Keep both ends out of the way of dup2 even in a GUI process with no stdio.
@@ -117,9 +120,19 @@ static int descriptor_limit(void)
 }
 
 #ifdef __APPLE__
+// Closing a guarded Darwin descriptor raises EXC_GUARD.
+static int mark_cloexec(int fd)
+{
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0)
+        return errno == EBADF ? 0 : -1;
+    if (flags & FD_CLOEXEC)
+        return 0;
+    return fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
 // Query the child's open descriptors directly so startup stays O(open fds)
-// even when kern.maxfilesperproc is large, and mark them CLOEXEC instead of
-// closing guarded descriptors.
+// even when kern.maxfilesperproc is large.
 static int close_darwin_fds(struct proc_fdinfo *buf, int buf_bytes)
 {
     struct proc_fdinfo stack[256];
@@ -129,33 +142,21 @@ static int close_darwin_fds(struct proc_fdinfo *buf, int buf_bytes)
     }
     pid_t pid = getpid();
     int capacity = buf_bytes / (int)sizeof(buf[0]);
-    for (;;) {
-        int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buf, buf_bytes);
-        if (bytes <= 0)
-            return -1;
-        int count = bytes / (int)sizeof(buf[0]);
-        int total = count < capacity ? bytes : proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
-        int complete = total > 0 && total <= bytes;
-        int closed = 0;
-        for (int i = 0; i < count; i++) {
-            int fd = buf[i].proc_fd;
-            if (fd < 4)
-                continue;
-            int flags = fcntl(fd, F_GETFD);
-            if (flags < 0 || (flags & FD_CLOEXEC))
-                continue;
-            if (complete) {
-                if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0)
-                    return -1;
-            } else if (close(fd) == 0) {
-                closed++;
-            }
-        }
-        if (complete)
-            return 0;
-        if (!closed)
+    int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buf, buf_bytes);
+    if (bytes <= 0)
+        return -1;
+    int count = bytes / (int)sizeof(buf[0]);
+    if (count == capacity) {
+        int total = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+        if (total <= 0 || total > bytes)
             return -1;
     }
+    for (int i = 0; i < count; i++) {
+        int fd = buf[i].proc_fd;
+        if (fd >= 4 && mark_cloexec(fd) < 0)
+            return -1;
+    }
+    return 0;
 }
 #endif
 
@@ -184,9 +185,8 @@ static int close_extra_fds(int limit
     }
     for (int i = 4; i < limit; i++) {
 #ifdef __APPLE__
-        int flags = fcntl(i, F_GETFD);
-        if (flags >= 0 && !(flags & FD_CLOEXEC))
-            fcntl(i, F_SETFD, flags | FD_CLOEXEC);
+        if (mark_cloexec(i) < 0)
+            return -1;
 #else
         close(i);
 #endif
@@ -307,7 +307,6 @@ API int fuju_pty_start(const char *path, char *const argv[], char *const env[],
         }
         for (int sig = 1; sig < NSIG; sig++)
             sigaction(sig, &action, NULL);
-        sigprocmask(SIG_SETMASK, &action.sa_mask, NULL);
 
         // Keep only the CLOEXEC error writer above stdio. EOF on that pipe
         // tells the parent execve succeeded, even if the program exits 127.
@@ -324,10 +323,15 @@ API int fuju_pty_start(const char *path, char *const argv[], char *const env[],
             goto failed;
 #endif
 
-        if (!cwd || chdir(cwd) == 0)
-            execve(path, argv, env);
+        if (cwd && chdir(cwd) < 0)
+            goto failed;
+        if (sigprocmask(SIG_SETMASK, &action.sa_mask, NULL) < 0)
+            goto failed;
+        execve(path, argv, env);
 failed:
         error = errno;
+        if (error == 0)
+            error = EIO;
         while (write(status[1], &error, sizeof(error)) < 0 && errno == EINTR) {}
         _exit(127);
     }
@@ -346,7 +350,7 @@ failed:
     do {
         count = read(status[0], &child_error, sizeof(child_error));
     } while (count < 0 && errno == EINTR);
-    error = count < 0 ? errno : count == sizeof(child_error) ? child_error : EIO;
+    error = count < 0 ? errno : count == sizeof(child_error) && child_error ? child_error : EIO;
     close(status[0]);
     if (count == 0 && set_flags(fd, 1) == 0) {
         *master = fd;
@@ -385,6 +389,10 @@ API int fuju_pty_resize(int fd, const PtySize *size)
 
 API PtyTransfer fuju_pty_transfer(int fd, uint8_t *data, int count, int writing, int *result)
 {
+    if (count < 0) {
+        *result = EINVAL;
+        return PTY_TRANSFER_ERROR;
+    }
     ssize_t n;
     do {
         n = writing ? write(fd, data, count) : read(fd, data, count);
@@ -434,7 +442,7 @@ API void fuju_pty_wake(int fd)
 // Report the exit code or 128 plus the signal in result, or errno on failure.
 API PtyStatus fuju_pty_wait(int pid, int *result)
 {
-    siginfo_t info;
+    siginfo_t info = {0};
     while (waitid(P_PID, pid, &info, WEXITED | WNOWAIT) < 0) {
         if (errno != EINTR) {
             *result = errno;
@@ -452,6 +460,8 @@ API void fuju_pty_reap(int pid)
 
 API void fuju_pty_stop(int pid, int force)
 {
+    if (pid <= 1)
+        return;
     if (!force) {
         if (kill(-pid, SIGHUP) < 0)
             kill(pid, SIGHUP);

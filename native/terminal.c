@@ -5,11 +5,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef __EMSCRIPTEN__
-// The untrimmed import table includes the desktop PTY functions.
+#ifdef _WIN32
+#define API __declspec(dllexport)
+#else
+#define API __attribute__((visibility("default")))
+#endif
+
+#if defined(__EMSCRIPTEN__) || defined(FUJU_PTY_STUBS)
 #include "pty_api.h"
+#endif
+
+#ifdef __EMSCRIPTEN__
 #include <malloc.h>
 static void *wasm_alloc(void *ctx, size_t bytes, uint8_t log_align, uintptr_t ra) {
+    if (log_align >= sizeof(size_t) * 8) return NULL;
     return memalign((size_t)1 << log_align, bytes);
 }
 static void wasm_free(void *ctx, void *ptr, size_t len, uint8_t log_align, uintptr_t ra) {
@@ -19,11 +28,6 @@ static const GhosttyAllocatorVtable wasm_vtable = {.alloc = wasm_alloc, .free = 
 const GhosttyAllocator fuju_wasm_allocator = {.vtable = &wasm_vtable};
 #endif
 
-#ifdef _WIN32
-#define API __declspec(dllexport)
-#else
-#define API __attribute__((visibility("default")))
-#endif
 #define TRY(expr) do { int result_ = (expr); if (result_) return result_; } while (0)
 #define GET(name, ptr) ghostty_terminal_get(e->term, GHOSTTY_TERMINAL_DATA_##name, ptr)
 #define SET(name, ptr) ghostty_terminal_set(e->term, GHOSTTY_TERMINAL_OPT_##name, ptr)
@@ -530,6 +534,7 @@ extern uint32_t fuju_terminal_color_overrides(GhosttyTerminal, bool *, bool *, b
 
 API int fuju_vt_capture(Engine *e, int32_t offset, uint64_t now, int full, int force, Frame **out) {
     *out = NULL;
+    if (offset < 0) return GHOSTTY_INVALID_VALUE;
     if (e->held && !force) return GHOSTTY_SUCCESS;
     Frame *f = &e->frame;
     GhosttyTerminalScrollbar scroll;
@@ -540,7 +545,7 @@ API int fuju_vt_capture(Engine *e, int32_t offset, uint64_t now, int full, int f
     TRY(GET(MOUSE_TRACKING, &mouse));
     f->alternate = screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE;
     f->mouse = mouse;
-    if (scroll.total - scroll.len > INT32_MAX) return GHOSTTY_LIMIT_EXCEEDED;
+    if (scroll.total < scroll.len || scroll.total - scroll.len > INT32_MAX) return GHOSTTY_LIMIT_EXCEEDED;
     f->history = (int32_t)(scroll.total - scroll.len);
     f->top = offset >= f->history ? 0 : f->history - offset;
     if (scroll.offset != (uint64_t)f->top) {
@@ -556,10 +561,6 @@ API int fuju_vt_capture(Engine *e, int32_t offset, uint64_t now, int full, int f
     bool fg, bg, cur;
     uint32_t overrides = fuju_terminal_color_overrides(e->term, &fg, &bg, &cur);
     full |= overrides != f->palette_overrides || fg != f->foreground_override || bg != f->background_override;
-    f->palette_overrides = overrides;
-    f->foreground_override = fg;
-    f->background_override = bg;
-    f->cursor_override = cur;
     TRY(ghostty_render_state_update(e->state, e->term));
     GhosttyRenderStateColors colors = {.size = sizeof(colors)};
     GhosttyRenderStateCursor cursor = {.size = sizeof(cursor)};
@@ -585,6 +586,10 @@ API int fuju_vt_capture(Engine *e, int32_t offset, uint64_t now, int full, int f
     }
     TRY(read_images(e));
     TRY(ghostty_render_state_clean(e->state));
+    f->palette_overrides = overrides;
+    f->foreground_override = fg;
+    f->background_override = bg;
+    f->cursor_override = cur;
     *out = f;
     return GHOSTTY_SUCCESS;
 }
@@ -625,9 +630,10 @@ API int fuju_vt_hyperlink(Engine *e, uint16_t x, int32_t y, uint8_t *buf, size_t
 API int fuju_vt_text(Engine *e, int area, uint16_t x, int32_t y, uint16_t x2, int32_t y2,
                      int rect, int unwrap, uint8_t *buf, size_t cap, size_t *len) {
     if (area != AREA_SELECTION) {
+        if (area != AREA_SCREEN && area != AREA_HISTORY) return GHOSTTY_INVALID_VALUE;
         size_t history;
         TRY(GET(SCROLLBACK_ROWS, &history));
-        if (history > INT32_MAX) return GHOSTTY_LIMIT_EXCEEDED;
+        if (history > INT32_MAX - e->size.rows) return GHOSTTY_LIMIT_EXCEEDED;
         x = 0;
         x2 = e->size.columns - 1;
         y = area == AREA_SCREEN ? (int32_t)history : 0;
@@ -665,9 +671,11 @@ API int fuju_vt_key(Engine *e, GhosttyKey key, GhosttyKeyAction action, GhosttyM
 API int fuju_vt_mouse(Engine *e, GhosttyMouseAction action, GhosttyMouseButton button, GhosttyMods mods,
                       float x, float y, int pressed,
                       uint8_t *buf, size_t cap, size_t *len) {
+    uint64_t width = (uint64_t)e->size.columns * e->size.cell_width;
+    uint64_t height = (uint64_t)e->size.rows * e->size.cell_height;
     GhosttyMouseEncoderSize size = {.size = sizeof(size),
-        .screen_width = e->size.columns * e->size.cell_width,
-        .screen_height = e->size.rows * e->size.cell_height,
+        .screen_width = width > UINT32_MAX ? UINT32_MAX : (uint32_t)width,
+        .screen_height = height > UINT32_MAX ? UINT32_MAX : (uint32_t)height,
         .cell_width = e->size.cell_width, .cell_height = e->size.cell_height};
     bool down = pressed;
     TRY(ghostty_mouse_encoder_set_from_terminal(e->mouse, e->term));
