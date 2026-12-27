@@ -68,8 +68,15 @@ public sealed class ShellIntegrationTests
                 Assert.DoesNotContain(shell, required, $"{shell} is required but not installed.");
                 continue;
             }
-            await CheckShellAsync(path, shell);
-            await CheckForgedMarkersAsync(path, shell);
+            try
+            {
+                await CheckShellAsync(path, shell);
+                await CheckForgedMarkersAsync(path, shell);
+            }
+            catch (OperationCanceledException e)
+            {
+                throw new TimeoutException($"Timed out testing {shell} integration.", e);
+            }
         }
     }
 
@@ -119,6 +126,9 @@ public sealed class ShellIntegrationTests
                 Environment =
                 {
                     ["HOME"] = root.FullName,
+                    ["ZDOTDIR"] = null,
+                    // Ubuntu's system zshrc can prompt about completion directory permissions.
+                    ["skip_global_compinit"] = "1",
                     ["XDG_CONFIG_HOME"] = root.FullName,
                     ["XDG_CACHE_HOME"] = root.FullName,
                     ["XDG_DATA_HOME"] = root.FullName
@@ -211,6 +221,7 @@ public sealed class ShellIntegrationTests
                 {
                     ["HOME"] = home,
                     ["ZDOTDIR"] = zdir,
+                    ["skip_global_compinit"] = "1",
                     ["XDG_CONFIG_HOME"] = home,
                     ["XDG_CACHE_HOME"] = home,
                     ["XDG_DATA_HOME"] = home,
