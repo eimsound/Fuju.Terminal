@@ -69,17 +69,6 @@ bash build/wasm.sh
 Android, iOS and the web support only stream sessions (`TerminalSession.FromStream`) and
 feed-only sessions (`FeedAsync`). Local PTYs are unavailable.
 
-With Fuju `0.1.0-preview.32`, pass one runtime identifier explicitly per APK. From the Android
-application directory, build each ABI separately.
-
-```sh
-dotnet build -c Debug -r android-arm64
-dotnet build -c Debug -r android-x64
-```
-
-Pass the same `-r` option when publishing. A combined `RuntimeIdentifiers` build without `-r`
-omits both `libfuju_native.so` and `libfuju_terminal.so` from the APK.
-
 After building the browser archive, run the same linkage check as CI from the repository root.
 
 ```sh

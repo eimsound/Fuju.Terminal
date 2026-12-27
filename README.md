@@ -6,25 +6,17 @@ process, run a local shell, or connect a stream or transport your application su
 
 ## Use the package
 
-`Fuju.Terminal` is not yet available on nuget.org. [Build from source](#build) for your target and run
-`dotnet pack src/Fuju.Terminal -c Release` from this repository. The dev package includes the native
-targets present in `native/out/`.
-
-In a .NET 11 application using the `Fuju.Sdk` version in [global.json](global.json), set
-`TERMINAL_PACKAGES` to the absolute path of this repository's `artifacts/package/release/` directory.
-Add the local package and restore its Fuju dependencies from nuget.org.
+In a .NET 11 application using the `Fuju.Sdk` version in [global.json](global.json), add `Fuju.Terminal`
+from nuget.org:
 
 ```sh
-dotnet package add Fuju.Terminal@0.1.0-dev --no-restore
-dotnet restore --source "$TERMINAL_PACKAGES" --source https://api.nuget.org/v3/index.json
+dotnet package add Fuju.Terminal --prerelease
 ```
 
-Apple targets also need compatible Fuju packages for the platform. Check their availability before
-targeting macOS or iOS.
+To test a local package instead, [build from source](#build) for your target, run
+`dotnet pack src/Fuju.Terminal -c Release`, and restore from `artifacts/package/release/`.
 
 Android, iOS and the web support stream and feed-only sessions. Local shells require a desktop.
-With Fuju `0.1.0-preview.32`, build each Android APK separately with `-r android-arm64` or
-`-r android-x64`. A combined `RuntimeIdentifiers` build without `-r` omits both native libraries.
 On the web, the .NET `browser-wasm` loader starts the app with the terminal engine linked into the
 runtime. See [mobile and browser builds](docs/building.md#mobile-and-browser-applications).
 

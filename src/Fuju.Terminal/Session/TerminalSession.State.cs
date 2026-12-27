@@ -35,11 +35,7 @@ public sealed partial class TerminalSession
     {
         lock (_gate)
         {
-            // Fuju 0.1.0-preview.32 keeps Scope.CurrentScope in a process-wide static;
-            // keep the context check until Fuju ships thread-local scope state.
-            if (Scope.CurrentScope is { IsDisposed: false } scope &&
-                SynchronizationContext.Current is { } context &&
-                context.GetType().Assembly == typeof(Scope).Assembly)
+            if (Scope.CurrentScope is { IsDisposed: false } scope)
             {
                 Track(ref _revision);
                 if (!_closingObservers && !_observers.ContainsKey(scope))

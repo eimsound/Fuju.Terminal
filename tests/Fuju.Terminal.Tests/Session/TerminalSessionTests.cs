@@ -522,12 +522,8 @@ public sealed class TerminalSessionTests
         using (var ui = UITest.Mount(() => UI.Column(
             UI.Show(() => showFirst.Value, () => UI.Text(() =>
             {
-                // The scope remains current globally during a concurrent host read.
-                var worker = Task.Run(() =>
-                {
-                    SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
-                    return session.Title;
-                });
+                // Ambient scope state is thread-local, so a concurrent host read does not subscribe.
+                var worker = Task.Run(() => session.Title);
                 Assert.IsTrue(worker.Wait(Timeout));
                 return session.Title;
             })),
