@@ -13,7 +13,7 @@ public sealed partial class TerminalSession
     private string _argument = "";
     private int? _status;
     private TerminalEngine.Pin _input, _outputStart, _prompt;
-    private bool _resetPins;
+    private bool _resetPins, _inputWrapped, _outputWrapped;
 
     /// <summary>Level of evidence for shell integration.</summary>
     public ShellIntegrationConfidence IntegrationConfidence => Observe(ref _confidence);
@@ -50,38 +50,54 @@ public sealed partial class TerminalSession
         {
             ObjectDisposedException.ThrowIf(_disposed != 0, this);
             cancellationToken.ThrowIfCancellationRequested();
+            if (after < 0 || after > _promptCount)
+                throw new ArgumentOutOfRangeException(nameof(after));
             if (after.HasValue ? after < _promptCount : _atPrompt)
                 return Task.FromResult(_promptCount);
-            if (after > _promptCount)
-                throw new ArgumentOutOfRangeException(nameof(after));
-            if (!_running && _transport != null)
+            if (_drained)
                 return Task.FromException<long>(new EndOfStreamException());
             _nextPrompt ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
             return _nextPrompt.Task.WaitAsync(cancellationToken);
         }
     }
 
-    // A callback cannot query the engine. Stop at parser-reported OSC boundaries
-    // so the cursor belongs to the marker, even for several commands per read.
     private void Feed(ReadOnlySpan<byte> bytes)
     {
         if (bytes.IsEmpty)
             return;
         SetUnread(!_focused);
+        WriteVt(bytes);
+        if (_active != null)
+            _dirty = true;
+        CheckHold();
+        Invalidate();
+    }
+
+    // A callback cannot query the engine. Stop at parser-reported OSC boundaries
+    // so the cursor belongs to the marker, even for several commands per read.
+    private void WriteVt(ReadOnlySpan<byte> bytes)
+    {
         while (!bytes.IsEmpty)
         {
             _replyingToClipboard = false;
             // The main screen cursor is unavailable once the alternate screen is active,
             // so record the command output just before a full-screen program takes over.
             int write = bytes.Length;
-            if (_active != null && _outputStart.IsSet && !_engine.Alternate && AlternateScreenEntry(bytes) is >= 0 and var entry)
+            if (_active != null && _outputStart.IsSet && !_outputStart.Alternate)
             {
-                if (entry == 0)
-                    _beforeAlternate = CurrentCommand();
-                else
-                    write = entry;
+                write = AlternateScreenEntry(bytes);
+                if (write == 0)
+                {
+                    if (!_engine.Alternate)
+                        _beforeAlternate = CurrentCommand();
+                    _sequence = Sequence.None;
+                    write = 1;
+                }
             }
-            bytes = bytes[_engine.WriteUntilBoundary(bytes[..write])..];
+            int consumed = _engine.WriteUntilBoundary(bytes[..write]);
+            if (consumed < write)
+                _sequence = Sequence.None; // The engine stopped at an earlier OSC terminator.
+            bytes = bytes[consumed..];
             if (_size.Columns != _engine.Columns)
             {
                 _size = _size with { Columns = _engine.Columns };
@@ -92,6 +108,9 @@ public sealed partial class TerminalSession
                 _engine.Clear(ref _prompt);
                 _engine.Clear(ref _input);
                 _engine.Clear(ref _outputStart);
+                _sequence = Sequence.None;
+                _mode = 0;
+                _alternateMode = false;
                 _resetPins = false;
             }
             if (_marker is { } kind)
@@ -100,10 +119,6 @@ public sealed partial class TerminalSession
                 HandleMarker(kind);
             }
         }
-        if (_active != null)
-            _dirty = true;
-        CheckHold();
-        Invalidate();
     }
 
     private void HandleMarker(EngineEvent kind)
@@ -125,7 +140,7 @@ public sealed partial class TerminalSession
                 }
                 _atPrompt = true;
                 if (kind == EngineEvent.InputStart)
-                    TrackCursor(ref _input);
+                    _inputWrapped = TrackCursor(ref _input);
                 else
                     _engine.Clear(ref _input);
                 break;
@@ -134,9 +149,9 @@ public sealed partial class TerminalSession
                 _atPrompt = false;
                 string command = _argument;
                 if (command.Length == 0 && _input.IsSet)
-                    command = UntilCursor(_input, out _).TrimEnd();
+                    command = UntilCursor(_input, _inputWrapped, out _).TrimEnd();
                 _engine.Clear(ref _input);
-                TrackCursor(ref _outputStart);
+                _outputWrapped = TrackCursor(ref _outputStart);
                 _active = new(++_nextCommand, command, "", null, false);
                 _beforeAlternate = null;
                 break;
@@ -148,29 +163,48 @@ public sealed partial class TerminalSession
         }
     }
 
-    // Offset of the first CSI ? Pm h that switches to the alternate screen (modes 47, 1047 or 1049), or -1.
-    private static int AlternateScreenEntry(ReadOnlySpan<byte> bytes)
+    private enum Sequence { None, Escape, Csi, PrivateMode }
+    private Sequence _sequence;
+    private int _mode;
+    private bool _alternateMode;
+
+    // Stop before the final 'h'. The engine can consume an incomplete CSI while
+    // the main screen cursor is still available, even across multiple reads.
+    private int AlternateScreenEntry(ReadOnlySpan<byte> bytes)
     {
-        int offset = 0;
-        while (bytes[offset..].IndexOf("\e[?"u8) is >= 0 and var found)
+        for (int i = 0; i < bytes.Length; i++)
         {
-            int start = offset + found, i = start + 3, mode = 0;
-            bool entry = false;
-            for (; i < bytes.Length && (char.IsAsciiDigit((char)bytes[i]) || bytes[i] == ';'); i++)
+            if (_sequence == Sequence.None)
             {
-                if (bytes[i] == ';')
-                {
-                    entry |= mode is 47 or 1047 or 1049;
-                    mode = 0;
-                }
-                else
-                    mode = Math.Min(mode * 10 + bytes[i] - '0', 100_000);
+                int escape = bytes[i..].IndexOf((byte)'\e');
+                if (escape < 0)
+                    break;
+                i += escape;
             }
-            if (i < bytes.Length && bytes[i] == 'h' && (entry || mode is 47 or 1047 or 1049))
-                return start;
-            offset = start + 3;
+            byte b = bytes[i];
+            if (b == '\e')
+                _sequence = Sequence.Escape;
+            else if (_sequence == Sequence.Escape && b == '[')
+                _sequence = Sequence.Csi;
+            else if (_sequence == Sequence.Csi && b == '?')
+            {
+                _sequence = Sequence.PrivateMode;
+                _mode = 0;
+                _alternateMode = false;
+            }
+            else if (_sequence == Sequence.PrivateMode && char.IsAsciiDigit((char)b))
+                _mode = Math.Min(_mode * 10 + b - '0', 100_000);
+            else if (_sequence == Sequence.PrivateMode && b == ';')
+            {
+                _alternateMode |= _mode is 47 or 1047 or 1049;
+                _mode = 0;
+            }
+            else if (_sequence == Sequence.PrivateMode && b == 'h' && (_alternateMode || _mode is 47 or 1047 or 1049))
+                return i;
+            else
+                _sequence = Sequence.None;
         }
-        return -1;
+        return bytes.Length;
     }
 
     private TerminalCommand? CurrentCommand()
@@ -179,7 +213,7 @@ public sealed partial class TerminalSession
             return _active;
         if (_outputStart.Alternate != _engine.Alternate)
             return _beforeAlternate ?? _active;
-        var output = UntilCursor(_outputStart, out bool truncated);
+        var output = UntilCursor(_outputStart, _outputWrapped, out bool truncated);
         return _active with { Output = output, Truncated = truncated };
     }
 
@@ -199,7 +233,7 @@ public sealed partial class TerminalSession
         _dirty = true;
     }
 
-    private string UntilCursor(in TerminalEngine.Pin start, out bool truncated)
+    private string UntilCursor(in TerminalEngine.Pin start, bool pendingWrap, out bool truncated)
     {
         const int limit = 65536;
         var grid = _engine.Grid;
@@ -212,6 +246,8 @@ public sealed partial class TerminalSession
         var point = Locate(start);
         truncated = !point.HasValue;
         TerminalPoint from = point ?? new(0, 0);
+        if (pendingWrap && point.HasValue)
+            from = from.Column + 1 < _size.Columns ? new(from.Column + 1, from.Row) : new(0, from.Row + 1);
         if (row < from.Row || (row == from.Row && col < from.Column))
             return "";
 

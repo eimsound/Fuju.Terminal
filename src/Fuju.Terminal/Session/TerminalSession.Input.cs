@@ -6,12 +6,18 @@ namespace Fuju.Terminal;
 public sealed partial class TerminalSession
 {
     /// <summary>Send literal UTF-8 input to a writable transport.</summary>
-    public Task SendTextAsync(string text, CancellationToken cancellationToken = default) =>
-        SendAsync(() => Encode(text), cancellationToken);
+    public Task SendTextAsync(string text, CancellationToken cancellationToken = default)
+    {
+        var bytes = Encode(text);
+        return SendAsync(() => bytes, cancellationToken);
+    }
 
     /// <summary>Send text using the program's current paste mode.</summary>
-    public Task PasteAsync(string text, CancellationToken cancellationToken = default) =>
-        SendAsync(() => _engine.EncodePaste(Encode(text)).ToArray(), cancellationToken);
+    public Task PasteAsync(string text, CancellationToken cancellationToken = default)
+    {
+        var bytes = Encode(text);
+        return SendAsync(() => _engine.EncodePaste(bytes).ToArray(), cancellationToken);
+    }
 
     /// <summary>Send a physical key press. Supply text for printable keys in the active layout.</summary>
     public Task SendKeyAsync(KeyCode key, KeyModifiers modifiers = default, string text = "",
@@ -19,9 +25,12 @@ public sealed partial class TerminalSession
         KeyAsync(key, modifiers, text, EngineKeyAction.Press, 0, default, false, cancellationToken);
 
     internal Task KeyAsync(KeyCode key, KeyModifiers modifiers, string text, EngineKeyAction action,
-        uint unshifted, KeyModifiers consumed, bool composing, CancellationToken token = default) =>
-        SendAsync(() => _engine.EncodeKey(PhysicalKey(key), Mods(modifiers), Encode(text), action,
+        uint unshifted, KeyModifiers consumed, bool composing, CancellationToken token = default)
+    {
+        var bytes = Encode(text);
+        return SendAsync(() => _engine.EncodeKey(PhysicalKey(key), Mods(modifiers), bytes, action,
             unshifted, Mods(consumed), composing).ToArray(), token);
+    }
 
     internal Task MouseAsync(EngineMouseAction action, EngineButton button, float x, float y,
         KeyModifiers modifiers = default, bool pressed = false, CancellationToken token = default) =>
@@ -29,7 +38,8 @@ public sealed partial class TerminalSession
 
     private static byte[] Encode(string text)
     {
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(Encoding.UTF8.GetByteCount(text), 1 << 20);
+        ArgumentNullException.ThrowIfNull(text);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(Encoding.UTF8.GetByteCount(text), 1 << 20, nameof(text));
         return Encoding.UTF8.GetBytes(text);
     }
 

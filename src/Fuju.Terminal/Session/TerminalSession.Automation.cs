@@ -27,6 +27,7 @@ public sealed partial class TerminalSession
     public async Task<string> ReadAsync(TerminalSelection selection, bool unwrap = true,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(selection);
         string result = "";
         await QueueAsync(() =>
         {
@@ -72,17 +73,16 @@ public sealed partial class TerminalSession
         CancellationToken cancellationToken = default)
     {
         TerminalSnapshot? result = null;
-        await QueuePagesAsync(() =>
+        await QueuePagesAsync(async () =>
         {
-            result = Snapshot(includeHistory, cancellationToken);
-            return Task.CompletedTask;
+            result = await SnapshotAsyncCore(includeHistory, cancellationToken).ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
         return result!;
     }
 
     // No other executor job can mutate the terminal. Release the engine lock
     // between captures so views can keep painting during a long replay export.
-    private TerminalSnapshot Snapshot(bool includeHistory, CancellationToken token)
+    private async Task<TerminalSnapshot> SnapshotAsyncCore(bool includeHistory, CancellationToken token)
     {
         var frame = new EngineFrame();
         var vt = new StringBuilder("\e[0m");
@@ -96,6 +96,8 @@ public sealed partial class TerminalSession
         int history = includeHistory ? frame.History : 0;
         int total = history + _size.Rows;
         EngineCell pen = default;
+        bool wrapped = false, spacer = false;
+        int batch = 0;
         for (int row = 0; row < total;)
         {
             token.ThrowIfCancellationRequested();
@@ -106,8 +108,27 @@ public sealed partial class TerminalSession
                     _engine.Capture(frame, offset, (ulong)Environment.TickCount64, true);
             for (int i = row - history + offset; i < frame.Rows.Length; i++, row++)
             {
+                if (OperatingSystem.IsBrowser() && batch >= 16384)
+                {
+                    await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                    token.ThrowIfCancellationRequested();
+                    _stop.Token.ThrowIfCancellationRequested();
+                    batch = 0;
+                }
                 var line = frame.Rows[i];
-                AppendLine(vt, line, ref pen);
+                batch += line.Cells.Length;
+                // A wide character supplies its own spacer, even across frame boundaries.
+                if (spacer && line.Cells[0].Width != EngineWidth.Wide)
+                    vt.Append(' ');
+                int start = vt.Length;
+                spacer = AppendLine(vt, line, ref pen);
+                if (wrapped && !line.Wrap && vt.Length == start)
+                {
+                    // Printing advances a pending wrap. Clear the temporary cell again.
+                    vt.Append("\e[0m \b\e[K");
+                    pen = default;
+                }
+                wrapped = line.Wrap;
                 if (!line.Wrap && row + 1 < total)
                 {
                     // Scrolling creates a blank row in the current background.
@@ -123,13 +144,15 @@ public sealed partial class TerminalSession
                     throw new InvalidOperationException("The VT replay exceeds the snapshot limit.");
             }
         }
+        if (spacer)
+            vt.Append(' ');
         vt.Append($"\e[0m\e[{cursor.Y + 1};{cursor.X + 1}H");
         if (!cursor.Visible)
             vt.Append("\e[?25l");
         return new(1, _size.Columns, _size.Rows, history, new(cursor.X, history + cursor.Y), text, vt.ToString());
     }
 
-    private static void AppendLine(StringBuilder vt, EngineRow row, ref EngineCell pen)
+    private static bool AppendLine(StringBuilder vt, EngineRow row, ref EngineCell pen)
     {
         var cells = row.Cells;
         int count = cells.Length;
@@ -139,7 +162,7 @@ public sealed partial class TerminalSession
         for (int x = 0; x < count; x++)
         {
             ref readonly var cell = ref cells[x];
-            if (cell.Width is EngineWidth.SpacerTail or EngineWidth.SpacerHead)
+            if (cell.Width == EngineWidth.SpacerTail)
                 continue;
             if (pen.Style != cell.Style || pen.Underline != cell.Underline ||
                 pen.Foreground != cell.Foreground || pen.Background != cell.Background ||
@@ -149,7 +172,9 @@ public sealed partial class TerminalSession
                 AppendStyle(vt, cell);
                 pen = cell;
             }
-            if (cell.IsImagePlaceholder || cell.Scalar == 0)
+            if (cell.Width == EngineWidth.SpacerHead && row.Wrap && x == cells.Length - 1)
+                return true;
+            if (cell.Width == EngineWidth.SpacerHead || cell.IsImagePlaceholder || cell.Scalar == 0)
                 vt.Append(' ');
             else if (cell.Count == 0)
                 AppendScalar(vt, cell.Scalar);
@@ -157,16 +182,22 @@ public sealed partial class TerminalSession
                 foreach (uint scalar in row.Grapheme(x))
                     AppendScalar(vt, scalar);
         }
+        return false;
     }
 
     private static void AppendScalar(StringBuilder vt, uint scalar)
     {
         if (scalar < 32 || scalar is >= 127 and < 160)
             vt.Append(' ');
-        else if (scalar < 65536)
-            vt.Append((char)scalar);
+        else if (scalar == 0x10EEEE || !Rune.TryCreate(scalar, out var rune))
+            vt.Append((char)Rune.ReplacementChar.Value);
+        else if (rune.IsBmp)
+            vt.Append((char)rune.Value);
         else
-            vt.Append(char.ConvertFromUtf32((int)scalar));
+        {
+            Span<char> chars = stackalloc char[2];
+            vt.Append(chars[..rune.EncodeToUtf16(chars)]);
+        }
     }
 
     private static void AppendStyle(StringBuilder vt, in EngineCell cell)

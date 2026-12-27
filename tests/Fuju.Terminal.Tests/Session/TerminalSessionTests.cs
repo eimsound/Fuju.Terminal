@@ -37,6 +37,11 @@ public sealed class TerminalSessionTests
         await session.FeedAsync(@"c:\logs\path");
         Assert.AreEqual(@"c:\logs\path", session.ActiveCommand?.Output);
         Assert.AreEqual("abc", view.SelectedText());
+        view.Selection = new(new(0, 0), new(session.Columns, 0), Rectangle: true);
+        Assert.IsNull(view.Selection);
+        Assert.AreEqual("", view.SelectedText());
+        view.Selection = new(new(session.Columns, 0), new(2, 0), Rectangle: true);
+        Assert.IsNull(view.Selection);
         Assert.IsTrue(view.Capture());
         Assert.AreEqual(1, view.Frame.DirtyRows.Length);
     }
@@ -80,6 +85,44 @@ public sealed class TerminalSessionTests
         Assert.IsTrue(view.Capture(0));
         Assert.AreEqual(1, view.Frame.Rows[^2].Cells[0].BackgroundIndex);
         Assert.AreEqual(0u, view.Frame.Rows[^1].Cells[^1].Background);
+    }
+
+    [TestMethod]
+    public async Task ReplayAdvancesThroughAnEmptyRowAfterASoftWrap()
+    {
+        var options = new TerminalSessionOptions { Columns = 5, Rows = 3 };
+        await using var original = new TerminalSession(options);
+        await original.FeedAsync("12345x\r\e[K\r\nhi");
+        var snapshot = await original.SnapshotAsync();
+        await using var replay = new TerminalSession(options);
+        await replay.FeedAsync(snapshot.Vt);
+        Assert.AreEqual(snapshot.Text, await replay.ReadAsync());
+        using var view = replay.Attach(() => { });
+        Assert.IsTrue(view.Capture());
+        Assert.IsTrue(view.Frame.Rows[0].Wrap);
+        Assert.IsFalse(view.Frame.Rows[1].Wrap);
+        Assert.AreEqual(0u, view.Frame.Rows[1].Cells[0].Scalar);
+        Assert.AreEqual("hi", await replay.ReadAsync(new TerminalSelection(new(0, 2), new(1, 2))));
+    }
+
+    [TestMethod]
+    [DataRow("界")]
+    [DataRow("界\r\e[KX")]
+    public async Task ReplayResolvesWideCharacterSpacersAcrossHistoryPages(string tail)
+    {
+        var options = new TerminalSessionOptions { Columns = 5, Rows = 2 };
+        await using var original = new TerminalSession(options);
+        await original.FeedAsync("first\r\n1234" + tail + "\r\nhi");
+        using var before = original.Attach(() => { });
+        Assert.IsTrue(before.Capture(int.MaxValue));
+        Assert.AreEqual(EngineWidth.SpacerHead, before.Frame.Rows[1].Cells[4].Width);
+        await using var replay = new TerminalSession(options);
+        await replay.FeedAsync((await original.SnapshotAsync(true)).Vt);
+        using var after = replay.Attach(() => { });
+        Assert.IsTrue(after.Capture());
+        Assert.AreEqual(2, after.Frame.History);
+        Assert.AreEqual((uint)tail[^1], after.Frame.Rows[0].Cells[0].Scalar);
+        Assert.AreEqual((uint)'h', after.Frame.Rows[1].Cells[0].Scalar);
     }
 
     [TestMethod]
@@ -127,8 +170,36 @@ public sealed class TerminalSessionTests
     public async Task CommandEndingAtTheRightMarginIncludesThePendingWrapCell()
     {
         await using var session = new TerminalSession(new TerminalSessionOptions { Columns = 5 });
-        await session.FeedAsync("\e]133;C\a12345\e]133;D;0\a");
-        Assert.AreEqual("12345", session.Commands.Single().Output);
+        await session.FeedAsync("hello\e]133;B\aabcde\e]133;C\a12345\e]133;D;0\a");
+        Assert.AreEqual(new TerminalCommand(1, "abcde", "12345", 0, false), session.Commands.Single());
+    }
+
+    [TestMethod]
+    public async Task InvalidArgumentsAreRejectedBeforeInputAdmission()
+    {
+        await using var session = new TerminalSession();
+        string oversized = new('界', 350000);
+        Assert.ThrowsExactly<ArgumentNullException>(() => { _ = session.SendTextAsync(null!); });
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => { _ = session.PasteAsync(oversized); });
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => { _ = session.SendKeyAsync(KeyCode.KeyA, text: oversized); });
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => { _ = session.WaitForPromptAsync(-1); });
+        await Assert.ThrowsExactlyAsync<ArgumentNullException>(() => session.ReadAsync(null!));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            TerminalSession.StartLocal(new() { FileName = "" }, new() { HistoryLines = -1 }));
+    }
+
+    [TestMethod]
+    public void ProgressComparesAndFormatsKnownAndUnknownStates()
+    {
+        var progress = new TerminalProgress(TerminalProgressState.Normal, 45);
+        var copy = progress with { };
+        var unknown = progress with { State = (TerminalProgressState)99 };
+        Assert.IsTrue(progress.Equals(copy));
+        Assert.AreEqual(progress.GetHashCode(), copy.GetHashCode());
+        Assert.AreNotEqual(progress, unknown);
+        Assert.AreNotEqual(progress, progress with { Percent = 46 });
+        Assert.AreEqual("TerminalProgress { State = Normal, Percent = 45 }", progress.ToString());
+        Assert.AreEqual("TerminalProgress { State = 99, Percent = 45 }", unknown.ToString());
     }
 
     [TestMethod]
@@ -171,6 +242,28 @@ public sealed class TerminalSessionTests
         await session.DisposeAsync();
         await using var writes = session.ReadClipboardWritesAsync().GetAsyncEnumerator();
         Assert.IsFalse(await writes.MoveNextAsync());
+    }
+
+    [TestMethod]
+    public async Task FullReplyQueuePreservesTheClipboardSnapshot()
+    {
+        var connection = new Connection { Block = true };
+        await using var session = new TerminalSession(connection, new() { AllowQueries = true });
+        using var stop = new CancellationTokenSource();
+        var blocked = session.SendTextAsync("blocked", stop.Token);
+        await connection.Started.Task.WaitAsync(Timeout);
+        for (int i = 0; i < 8; i++)
+            await session.FeedAsync("\e[6n");
+        session.SetClipboardReadSnapshot("Hi");
+        await session.FeedAsync("\e]52;c;?\a");
+
+        connection.Block = false;
+        stop.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => blocked.WaitAsync(Timeout));
+        await session.SendTextAsync("|").WaitAsync(Timeout);
+        await session.FeedAsync("\e]52;c;?\a");
+        await session.SendTextAsync("!").WaitAsync(Timeout);
+        StringAssert.EndsWith(connection.Input.ToString(), "|\e]52;c;SGk=\a!");
     }
 
     [TestMethod]
@@ -222,6 +315,60 @@ public sealed class TerminalSessionTests
         await all.WaitAsync(Timeout).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         Assert.IsTrue(writes.All(task => task.IsCanceled || task.IsFaulted));
         Assert.AreEqual(1, connection.Disposals);
+    }
+
+    [TestMethod]
+    public async Task EachSynchronizedOutputHoldGetsItsOwnTimeout()
+    {
+        await using var session = new TerminalSession();
+        await session.FeedAsync("\e[?2026hfirst");
+        await Task.Delay(85);
+        long started = Environment.TickCount64;
+        await session.FeedAsync("\e[?2026l\e[?2026hsecond");
+        var released = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TerminalSession.Attachment? view = null;
+        using var attachment = view = session.Attach(() =>
+        {
+            if (view!.Capture())
+                released.TrySetResult(Environment.TickCount64);
+        });
+        Assert.IsFalse(attachment.Capture());
+        Assert.IsTrue(await released.Task.WaitAsync(Timeout) - started >= 150);
+    }
+
+    [TestMethod]
+    public async Task ScrollingAndMatchRevealUseLivePinsBetweenCaptures()
+    {
+        await using var session = new TerminalSession(new TerminalSessionOptions { Rows = 3 });
+        using var view = session.Attach(() => { });
+        await session.FeedAsync("0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6");
+        Assert.IsTrue(view.Capture(1, nowMs: 100));
+        view.Match = new(new(0, 1), new(0, 1));
+        await session.FeedAsync("\r\n7\r\n8");
+        Assert.IsTrue(view.CaptureRelative(1, nowMs: 110));
+        Assert.AreEqual(2, view.Frame.Top);
+        await session.FeedAsync("\r\n9");
+        Assert.IsTrue(view.RevealMatch(2, nowMs: 120));
+        Assert.AreEqual(0, view.Frame.Top);
+        Assert.IsFalse(view.RevealMatch(2));
+        Assert.IsTrue(view.Match?.Start == new TerminalPoint(0, 1));
+        Assert.IsTrue(view.Match?.End != new TerminalPoint(1, 1));
+    }
+
+    [TestMethod]
+    public async Task DetachedAndDisposedViewsCannotTranslatePoints()
+    {
+        await using var session = new TerminalSession();
+        using var first = session.Attach(() => { });
+        using var second = session.Attach(() => { });
+        Assert.IsTrue(first.Capture());
+        Assert.IsTrue(second.Capture());
+        first.Dispose();
+        Assert.IsNull(first.ToEngine(default));
+        Assert.IsNull(first.FromEngine(default));
+        await session.DisposeAsync();
+        Assert.IsNull(second.ToEngine(default));
+        Assert.IsNull(second.FromEngine(default));
     }
 
     [TestMethod]
@@ -294,6 +441,7 @@ public sealed class TerminalSessionTests
         Assert.AreEqual("abc", view.SelectedText());
         // Until the next capture the selection stays where the captured frame shows it.
         Assert.AreEqual(2, view.Selection?.Start.Row);
+        Assert.IsNull(view.FromEngine(new(0, 0)));
         Assert.IsTrue(view.Capture());
         Assert.AreEqual(4, view.Selection?.Start.Row);
     }
@@ -412,11 +560,36 @@ public sealed class TerminalSessionTests
         await session.FeedAsync("\e]133;A\a$ \e]133;B\atop\r\n\e]133;C\aloading\r\n");
         string before = session.ActiveCommand!.Output;
         StringAssert.Contains(before, "loading");
-        await session.FeedAsync("\e[?25l\e[?1;1049hfull screen");
+        await session.FeedAsync("\e[?25l\e");
+        await session.FeedAsync("[?1;10");
+        await session.FeedAsync("49hfull screen");
         Assert.AreEqual(before, session.ActiveCommand!.Output);
         await session.FeedAsync("\e]133;D;3\a");
         Assert.AreEqual(before, session.Commands[^1].Output);
         Assert.AreEqual(3, session.Commands[^1].ExitCode);
+    }
+
+    [TestMethod]
+    public async Task FeedPreservesRawAndUtf8ContinuationBytesInTextAndOsc()
+    {
+        await using var session = new TerminalSession();
+        await session.FeedAsync("\e]133;C\a");
+        await session.FeedAsync(new byte[] { 0xC3 });
+        await session.FeedAsync(new byte[] { 0x9B, 0x9B });
+        await session.FeedAsync("?1049h");
+        using var view = session.Attach(() => { });
+        Assert.IsTrue(view.Capture());
+        Assert.IsFalse(view.Frame.Alternate);
+        Assert.AreEqual("Û\uFFFD?1049h", session.ActiveCommand?.Output);
+
+        byte[] payload = [.. "7400;Û"u8, 0x9B, .. "tail"u8];
+        await session.FeedAsync("\e]");
+        await session.FeedAsync(payload);
+        await session.FeedAsync("\a");
+        await using var unknown = session.ReadUnknownSequencesAsync().GetAsyncEnumerator();
+        Assert.IsTrue(await unknown.MoveNextAsync().AsTask().WaitAsync(Timeout));
+        Assert.IsTrue(unknown.Current.IsOsc && unknown.Current.BellTerminated);
+        Assert.IsTrue(unknown.Current.Payload.Span.SequenceEqual(payload));
     }
 
     [TestMethod]
@@ -426,8 +599,15 @@ public sealed class TerminalSessionTests
         await using var session = new TerminalSession(transport);
         var view = session.Attach(() => { });
         // The resize holds the executor, so the first feed after exit outlasts the idle interval.
-        _ = view.SetSizeAsync(100, 30, 8, 16);
+        var resize = view.SetSizeAsync(100, 30, 8, 16);
+        using var timeout = new CancellationTokenSource(Timeout);
+        while (session.IsRunning)
+            await Task.Delay(1, timeout.Token);
+        var prompt = session.WaitForPromptAsync();
+        await resize.WaitAsync(Timeout);
+        Assert.AreEqual(1L, await prompt.WaitAsync(Timeout));
         await session.Completion.WaitAsync(Timeout);
+        await Assert.ThrowsExactlyAsync<EndOfStreamException>(() => session.WaitForPromptAsync(1));
         StringAssert.Contains(await session.ReadAsync(), "first second");
     }
 
@@ -450,7 +630,7 @@ public sealed class TerminalSessionTests
                     return Encoding.UTF8.GetBytes("first ", buffer.Span);
                 case 2:
                     await Task.Delay(20, cancellationToken);
-                    return Encoding.UTF8.GetBytes("second", buffer.Span);
+                    return Encoding.UTF8.GetBytes("second\e]133;A\a", buffer.Span);
                 default:
                     return 0;
             }
@@ -468,6 +648,28 @@ public sealed class TerminalSessionTests
     }
 
     [TestMethod]
+    public async Task TransportShutdownCancelsOutstandingPromptWaits()
+    {
+        await using var session = new TerminalSession(new Connection());
+        var prompt = session.WaitForPromptAsync();
+        await session.DisposeAsync();
+        Assert.IsTrue(prompt.IsCanceled);
+    }
+
+    [TestMethod]
+    public async Task FailedTransportResizeCanRetryTheCurrentGridSize()
+    {
+        var connection = new Connection { FailFirstResize = true };
+        await using var session = new TerminalSession(connection);
+        await Assert.ThrowsExactlyAsync<IOException>(() => session.ResizeAsync(100, 30));
+        Assert.AreEqual((100, 30), (session.Columns, session.Rows));
+        await session.ResizeAsync(100, 30);
+        await session.ResizeAsync(100, 30);
+        Assert.AreEqual(2, connection.ResizeAttempts);
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
     public void DisposalReachesObserversOfARunningSession()
     {
         var session = new TerminalSession(new Connection());
@@ -500,7 +702,8 @@ public sealed class TerminalSessionTests
         internal readonly TaskCompletionSource Echo = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Resizing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _reads;
-        internal bool Block, BlockResize;
+        internal bool Block, BlockResize, FailFirstResize;
+        internal int ResizeAttempts;
         internal int Disposals;
 
         public bool ReportsProcessExit { get; init; }
@@ -529,6 +732,8 @@ public sealed class TerminalSessionTests
 
         public async ValueTask ResizeAsync(int cols, int rows, int cellWidth, int cellHeight, CancellationToken cancellationToken)
         {
+            if (++ResizeAttempts == 1 && FailFirstResize)
+                throw new IOException();
             Resizing.TrySetResult();
             if (BlockResize)
                 await Task.Delay(-1, cancellationToken);

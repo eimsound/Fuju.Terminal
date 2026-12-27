@@ -6,6 +6,7 @@ public sealed partial class TerminalSession
     private Attachment? _colorSource;
     private bool _focused;
     private bool _timerPending, _forceCapture;
+    private long _holdDeadlineMs;
 
     private void CheckHold()
     {
@@ -17,21 +18,31 @@ public sealed partial class TerminalSession
         if (_forceCapture || _timerPending)
             return;
         _timerPending = true;
-        _ = ReleaseFramesAsync();
+        _ = ReleaseFramesAsync(_stop.Token);
     }
 
-    private async Task ReleaseFramesAsync()
+    private async Task ReleaseFramesAsync(CancellationToken token)
     {
         try
         {
-            await Task.Delay(150, _stop.Token).ConfigureAwait(false);
-            lock (_gate)
+            long remaining = _holdDeadlineMs - Environment.TickCount64;
+            while (true)
             {
-                _timerPending = false;
-                if (_disposed == 0 && _engine.Held)
+                if (remaining > 0)
+                    await Task.Delay((int)remaining, token).ConfigureAwait(false);
+                lock (_gate)
                 {
-                    _forceCapture = true;
-                    Invalidate();
+                    if (_disposed == 0 && _engine.Held)
+                    {
+                        // A new hold can start while the previous delay is pending.
+                        remaining = _holdDeadlineMs - Environment.TickCount64;
+                        if (remaining > 0)
+                            continue;
+                        _forceCapture = true;
+                        Invalidate();
+                    }
+                    _timerPending = false;
+                    return;
                 }
             }
         }
@@ -147,7 +158,7 @@ public sealed partial class TerminalSession
         }
 
         // Positive offset scrolls toward history. Omit it to preserve the current anchor.
-        internal bool Capture(int? offsetFromBottom = null)
+        internal bool Capture(int? offsetFromBottom = null, ulong? nowMs = null)
         {
             lock (owner._gate)
             {
@@ -156,10 +167,8 @@ public sealed partial class TerminalSession
                     return false;
                 if (owner._engine.Held && !owner._forceCapture)
                     return false;
-                int offset = Math.Max(0, offsetFromBottom ?? 0);
-                if (offsetFromBottom == null && _top.IsSet && !owner._engine.Alternate)
-                    offset = owner._engine.Grid.History - (owner.Locate(_top)?.Row ?? 0);
-                if (!owner._engine.Capture(Frame, Math.Max(0, offset), (ulong)Environment.TickCount64, owner._forceCapture))
+                int offset = offsetFromBottom ?? CurrentOffset();
+                if (!owner._engine.Capture(Frame, Math.Max(0, offset), nowMs ?? (ulong)Environment.TickCount64, owner._forceCapture))
                     return false;
                 CellWidth = owner._size.CellWidth;
                 CellHeight = owner._size.CellHeight;
@@ -176,10 +185,40 @@ public sealed partial class TerminalSession
             }
         }
 
+        private int CurrentOffset() => _top.IsSet && !owner._engine.Alternate
+            ? Math.Max(0, owner._engine.Grid.History - (owner.Locate(_top)?.Row ?? 0))
+            : 0;
+
+        internal bool CaptureRelative(int deltaRows, ulong? nowMs = null)
+        {
+            lock (owner._gate)
+            {
+                if (_detached || owner._disposed != 0)
+                    return false;
+                return Capture((int)Math.Clamp((long)CurrentOffset() + deltaRows, 0, int.MaxValue), nowMs);
+            }
+        }
+
+        internal bool RevealMatch(int spareRows, ulong? nowMs = null)
+        {
+            lock (owner._gate)
+            {
+                if (EngineRange(_match) is not { } match)
+                    return false;
+                if (Shift() is int shift && match.Start.Row >= Frame.Top + shift &&
+                    match.End.Row < Frame.Top + shift + Frame.Rows.Length)
+                    return false;
+                long offset = (long)owner._engine.Grid.History - match.Start.Row + Math.Max(0, spareRows) / 2;
+                return Capture((int)Math.Clamp(offset, 0, int.MaxValue), nowMs);
+            }
+        }
+
         // Points a view exchanges are in its captured frame. Trimmed history or reflow can
         // move those rows in the engine before the next capture; the frame's top row follows them.
         private int? Shift()
         {
+            if (_detached || owner._disposed != 0)
+                return null;
             if (!_frameTop.IsSet)
                 return 0;
             return owner.Locate(_frameTop) is { } top ? top.Row - Frame.Top : null;
@@ -194,13 +233,13 @@ public sealed partial class TerminalSession
         internal TerminalPoint? FromEngine(TerminalPoint point)
         {
             lock (owner._gate)
-                return Shift() is int shift ? new TerminalPoint(point.Column, point.Row - shift) : null;
+                return Shift() is int shift && point.Row - shift >= 0 ? new TerminalPoint(point.Column, point.Row - shift) : null;
         }
 
         internal bool CaptureRow(int row)
         {
             lock (owner._gate)
-                return Capture(Math.Max(0, owner._engine.Grid.History - row));
+                return !_detached && owner._disposed == 0 && Capture(Math.Max(0, owner._engine.Grid.History - row));
         }
 
         internal TerminalSelection? Selection
@@ -249,9 +288,16 @@ public sealed partial class TerminalSession
         {
             lock (owner._gate)
             {
+                if (_detached || owner._disposed != 0)
+                    return;
                 Pin(ref range.First, value?.Start);
                 Pin(ref range.Last, value?.End);
-                range.Rectangle = value?.Rectangle == true;
+                if (value != null && (!range.First.IsSet || !range.Last.IsSet))
+                {
+                    owner._engine.Clear(ref range.First);
+                    owner._engine.Clear(ref range.Last);
+                }
+                range.Rectangle = range.First.IsSet && value?.Rectangle == true;
             }
         }
 

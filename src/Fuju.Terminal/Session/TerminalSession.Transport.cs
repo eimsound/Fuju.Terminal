@@ -23,16 +23,21 @@ public sealed partial class TerminalSession
             Columns = options.Columns, Rows = options.Rows,
             CellWidth = options.CellWidth, CellHeight = options.CellHeight
         };
+        var size = new Size(process.Columns, process.Rows,
+            process.CellWidth != ITerminalTransport.UnknownPixels ? process.CellWidth : options.CellWidth,
+            process.CellHeight != ITerminalTransport.UnknownPixels ? process.CellHeight : options.CellHeight);
+        size.Validate();
+        ArgumentOutOfRangeException.ThrowIfNegative(options.HistoryLines);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.HistoryBytes);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.ImageBytes);
         var pty = LocalPty.Start(process);
         try
         {
-            return new(pty, options, new(process.Columns, process.Rows,
-                process.CellWidth != ITerminalTransport.UnknownPixels ? process.CellWidth : options.CellWidth,
-                process.CellHeight != ITerminalTransport.UnknownPixels ? process.CellHeight : options.CellHeight));
+            return new(pty, options, size);
         }
         catch
         {
-            _ = pty.DisposeAsync();
+            _ = ObserveCompletionAsync(pty.DisposeAsync().AsTask());
             throw;
         }
     }

@@ -15,7 +15,7 @@ public sealed partial class TerminalSession
     private bool _unread;
     private byte[]? _clipboard;
     private bool _replyingToClipboard;
-    private readonly ArrayBufferWriter<byte> _replies = new();
+    private ArrayBufferWriter<byte> _replies = new();
     private readonly Channel<TerminalSequence> _unknown = Channel.CreateBounded<TerminalSequence>(
         new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.DropOldest });
     private readonly Channel<string> _writes = Channel.CreateBounded<string>(8);
@@ -42,7 +42,7 @@ public sealed partial class TerminalSession
                 context.GetType().Assembly == typeof(Scope).Assembly)
             {
                 Track(ref _revision);
-                if (_disposed == 0 && !_observers.ContainsKey(scope))
+                if (!_closingObservers && !_observers.ContainsKey(scope))
                 {
                     var observer = new StateObserver(this, scope);
                     _observers.Add(scope, observer);
@@ -182,7 +182,8 @@ public sealed partial class TerminalSession
                     _replies.Write(data);
                 return default;
             case EngineEvent.ClipboardRead:
-                if ((EngineClipboard)a != EngineClipboard.Standard || _clipboard == null ||
+                if (!Writable || Volatile.Read(ref _pendingReplies) >= OutputSlots ||
+                    (EngineClipboard)a != EngineClipboard.Standard || _clipboard == null ||
                     (!data.IsEmpty && !data.SequenceEqual("text/plain"u8)))
                     return default;
                 var snapshot = _clipboard;
@@ -205,13 +206,13 @@ public sealed partial class TerminalSession
                 break;
             case EngineEvent.Progress: _progress = (EngineProgress)a == EngineProgress.Remove ? null : new((TerminalProgressState)a, b); break;
             case EngineEvent.RenderHold:
-                if (a == 0)
-                    _forceCapture = false;
+                _holdDeadlineMs = a == 0 ? 0 : Environment.TickCount64 + 150;
+                _forceCapture = false;
                 return default;
             case EngineEvent.Reset:
                 _title = _workingDirectory = "";
                 _progress = null;
-                _active = null;
+                _active = _beforeAlternate = null;
                 _atPrompt = false;
                 _resetPins = true;
                 break;

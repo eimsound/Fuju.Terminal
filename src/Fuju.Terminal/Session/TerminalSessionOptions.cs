@@ -54,6 +54,10 @@ public readonly struct TerminalPoint(int column, int row) : IEquatable<TerminalP
     public override bool Equals(object? obj) => obj is TerminalPoint other && Equals(other);
     /// <inheritdoc/>
     public override int GetHashCode() => HashCode.Combine(Column, Row);
+    /// <summary>Whether both points refer to the same cell.</summary>
+    public static bool operator ==(TerminalPoint left, TerminalPoint right) => left.Equals(right);
+    /// <summary>Whether the points refer to different cells.</summary>
+    public static bool operator !=(TerminalPoint left, TerminalPoint right) => !left.Equals(right);
 }
 
 /// <summary>Inclusive endpoints of a linear or rectangular selection.</summary>
@@ -91,7 +95,29 @@ public enum TerminalProgressState
 }
 
 /// <summary>Latest OSC progress report.</summary>
-public sealed record TerminalProgress(TerminalProgressState State, int Percent);
+public sealed record TerminalProgress(TerminalProgressState State, int Percent)
+{
+    /// <inheritdoc/>
+    public bool Equals(TerminalProgress? other) =>
+        other != null && (int)State == (int)other.State && Percent == other.Percent;
+
+    /// <inheritdoc/>
+    public override int GetHashCode() => HashCode.Combine((int)State, Percent);
+
+    private bool PrintMembers(System.Text.StringBuilder builder)
+    {
+        builder.Append("State = ").Append(State switch
+        {
+            TerminalProgressState.Normal => nameof(TerminalProgressState.Normal),
+            TerminalProgressState.Error => nameof(TerminalProgressState.Error),
+            TerminalProgressState.Indeterminate => nameof(TerminalProgressState.Indeterminate),
+            TerminalProgressState.Paused => nameof(TerminalProgressState.Paused),
+            _ => ((int)State).ToString()
+        });
+        builder.Append(", Percent = ").Append(Percent);
+        return true;
+    }
+}
 
 /// <summary>Untrusted notification text supplied by the program.</summary>
 public sealed record TerminalNotification(string Title, string Body);
