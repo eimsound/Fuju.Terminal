@@ -136,7 +136,7 @@ public sealed partial class TerminalNode : Node
     public int ScrollOffset => _view is { Frame: var f } ? f.History - f.Top : 0;
 
     /// <summary>Scroll towards history by a positive number of rows, or towards the bottom by a negative number.</summary>
-    public void ScrollBy(int rows) => Refresh((int)Math.Clamp((long)ScrollOffset + rows, 0, int.MaxValue));
+    public void ScrollBy(int rows) => Refresh(delta: rows);
 
     /// <summary>Follow new output.</summary>
     public void ScrollToBottom() => Refresh(0);
@@ -180,7 +180,7 @@ public sealed partial class TerminalNode : Node
         if (CanWrite && WindowHost?.Clipboard is { } clipboard &&
             await clipboard.GetTextAsync() is { Length: > 0 } text && version == _pasteVersion && CanWrite)
         {
-            ScrollToBottom();
+            BeginInput();
             await Session.PasteAsync(text);
         }
     }
@@ -209,8 +209,10 @@ public sealed partial class TerminalNode : Node
         ClearImages();
         _measured = null;
         _accessible = null;
+        _semanticsDirty = false;
         _paintedTheme = null;
         _selection = null;
+        _dragged = false;
         StopSearch();
         _match = null;
         _query = "";

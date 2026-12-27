@@ -50,27 +50,28 @@ public sealed partial class TerminalNode
         }
     }
 
-    private Color Resolve(PaintContext context, uint argb, int index, Color fallback, bool background = false)
+    private Color DefaultColor(PaintContext context, bool background)
     {
-        if ((uint)index < 16)
-        {
-            if (context.Theme.Variant == Theming.ThemeVariant.HighContrast)
-                return context.Theme.Get(background ? TerminalTheme.Background : TerminalTheme.Foreground);
-            if ((Frame.PaletteOverrides & (1u << index)) == 0)
-                return context.Theme.Get(TerminalTheme.Ansi(index));
-        }
+        if (context.Theme.Variant == Theming.ThemeVariant.HighContrast)
+            return context.Theme.Get(background ? TerminalTheme.Background : TerminalTheme.Foreground);
+        if (background)
+            return Frame.BackgroundOverride ? Color.Argb(Frame.Background) : context.Theme.Get(TerminalTheme.Background);
+        return Frame.ForegroundOverride ? Color.Argb(Frame.Foreground) : context.Foreground;
+    }
+
+    private Color Resolve(PaintContext context, uint argb, int index, Color fallback)
+    {
+        if (context.Theme.Variant == Theming.ThemeVariant.HighContrast)
+            return fallback;
+        if ((uint)index < 16 && (Frame.PaletteOverrides & (1u << index)) == 0)
+            return context.Theme.Get(TerminalTheme.Ansi(index));
         return argb == 0 ? fallback : Color.Argb(argb);
     }
 
-    private Color CellColor(PaintContext context, in EngineCell cell, bool background)
-    {
-        bool inverse = (cell.Style & EngineStyle.Inverse) != 0;
-        if (background != inverse)
-            return Resolve(context, cell.Background, cell.BackgroundIndex,
-                Frame.BackgroundOverride ? Color.Argb(Frame.Background) : context.Theme.Get(TerminalTheme.Background), true);
-        return Resolve(context, cell.Foreground, cell.ForegroundIndex,
-            Frame.ForegroundOverride ? Color.Argb(Frame.Foreground) : context.Foreground);
-    }
+    private Color CellColor(PaintContext context, in EngineCell cell, bool background) =>
+        background != ((cell.Style & EngineStyle.Inverse) != 0)
+            ? Resolve(context, cell.Background, cell.BackgroundIndex, DefaultColor(context, true))
+            : Resolve(context, cell.Foreground, cell.ForegroundIndex, DefaultColor(context, false));
 
     private sealed class RowNode(TerminalNode owner, int y, bool background) : Node
     {
@@ -141,7 +142,7 @@ public sealed partial class TerminalNode
                 text.Clear();
                 do
                     text.Append(row, x++);
-                while (x < cells.Length && ((int)cells[x].Style & 3) == face && NeedsGlyph(cells[x]));
+                while (x < cells.Length && SameInk(cell, cells[x]) && NeedsGlyph(cells[x]));
 
                 owner.Shape(WindowHost!.TextSystem, text.Text, face);
                 var glyphs = owner._buffer.Glyphs;
@@ -163,7 +164,7 @@ public sealed partial class TerminalNode
             }
 
             static bool NeedsGlyph(in EngineCell cell) =>
-                cell.Scalar > 32 && !cell.IsImagePlaceholder && !TerminalSymbols.Contains(cell.Scalar) &&
+                (cell.Scalar > 32 || cell.Count > 0) && !cell.IsImagePlaceholder && !TerminalSymbols.Contains(cell.Scalar) &&
                 (cell.Style & EngineStyle.Invisible) == 0;
         }
 
@@ -198,14 +199,15 @@ public sealed partial class TerminalNode
                 if (visible)
                     owner.Decorate(context, cell, start, x - start, color);
             }
-
-            static bool SameInk(in EngineCell a, in EngineCell b) => !b.IsImagePlaceholder &&
-                !TerminalSymbols.Contains(b.Scalar) && a.Style == b.Style && a.Foreground == b.Foreground &&
-                a.ForegroundIndex == b.ForegroundIndex && a.Underline == b.Underline &&
-                a.UnderlineColor == b.UnderlineColor && a.UnderlineIndex == b.UnderlineIndex &&
-                ((a.Style & EngineStyle.Inverse) == 0 ||
-                 (a.Background == b.Background && a.BackgroundIndex == b.BackgroundIndex));
         }
+
+        // RTL clusters may run backwards within a draw, never across its ink boundary.
+        private static bool SameInk(in EngineCell a, in EngineCell b) => !b.IsImagePlaceholder &&
+            !TerminalSymbols.Contains(b.Scalar) && a.Style == b.Style && a.Foreground == b.Foreground &&
+            a.ForegroundIndex == b.ForegroundIndex && a.Underline == b.Underline &&
+            a.UnderlineColor == b.UnderlineColor && a.UnderlineIndex == b.UnderlineIndex &&
+            ((a.Style & EngineStyle.Inverse) == 0 ||
+             (a.Background == b.Background && a.BackgroundIndex == b.BackgroundIndex));
 
         internal bool Changed(EngineRow row)
         {
@@ -244,25 +246,37 @@ public sealed partial class TerminalNode
 
     private void Decorate(PaintContext context, in EngineCell cell, int column, int columns, Color color)
     {
-        float left = column * _width, width = columns * _width, pixel = 1 / _scale;
+        float left = column * _width;
+        float width = Math.Min(columns * _width, _viewport.Width - left);
+        if (width <= 0)
+            return;
+        float thickness = Math.Max(1, MathF.Round(_scale)) / _scale;
         if ((cell.Style & EngineStyle.Overline) != 0)
-            context.FillRect(new Rect(left, 0, width, pixel), color);
+            context.FillRect(new Rect(left, 0, width, thickness), color);
         if ((cell.Style & EngineStyle.Strikethrough) != 0)
-            context.FillRect(new Rect(left, _height / 2, width, pixel), color);
+            context.FillRect(new Rect(left, _height / 2, width, thickness), color);
         if (cell.Underline == EngineUnderline.None)
             return;
 
-        color = Resolve(context, cell.UnderlineColor, cell.UnderlineIndex, color);
-        float y = Math.Min(_height - pixel, _baseline + pixel);
+        color = Resolve(context, cell.UnderlineColor, cell.UnderlineIndex, color).WithAlpha(color.A);
+        float y = Math.Min(_height - thickness, _baseline + thickness);
         if (cell.Underline is EngineUnderline.Dotted or EngineUnderline.Dashed)
         {
-            float dash = cell.Underline == EngineUnderline.Dotted ? pixel : 4 * pixel;
-            for (float x = 0; x < width; x += dash + 2 * pixel)
-                context.FillRect(new Rect(left + x, y, Math.Min(dash, width - x), pixel), color);
+            const int maxDashes = 512;
+            float dash = cell.Underline == EngineUnderline.Dotted ? thickness : 4 * thickness;
+            float step = Math.Max(dash + 2 * thickness, width / maxDashes);
+            for (int i = 0; i < maxDashes && i * step < width; i++)
+            {
+                float x = i * step;
+                context.FillRect(new Rect(left + x, y, Math.Min(dash, width - x), thickness), color);
+            }
             return;
         }
-        if (cell.Underline == EngineUnderline.Double)
-            context.FillRect(new Rect(left, y - 2 * pixel, width, pixel), color);
-        context.DrawUnderline(left, y, width, pixel, color, cell.Underline == EngineUnderline.Curly);
+        if (cell.Underline == EngineUnderline.Double && _height >= 3 * thickness)
+        {
+            y = Math.Min(y, _height - 3 * thickness);
+            context.FillRect(new Rect(left, y + 2 * thickness, width, thickness), color);
+        }
+        context.DrawUnderline(left, y, width, thickness, color, cell.Underline == EngineUnderline.Curly);
     }
 }

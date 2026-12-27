@@ -42,12 +42,12 @@ public sealed partial class TerminalNode
             return Reveal(text, null);
         try
         {
-            var previous = _query == text ? _match : null;
             if (yieldToUI)
                 await Task.Yield();
             token.ThrowIfCancellationRequested();
-            if (probe != _search || !probe.Capture(int.MaxValue))
+            if (probe != _search || !probe.Capture(int.MaxValue, NowMs))
                 return false;
+            var previous = _query == text ? _view.Match : null;
             return await Scan(probe, text, backwards, Convert(previous, _view, probe), yieldToUI, token);
         }
         finally
@@ -62,6 +62,10 @@ public sealed partial class TerminalNode
     {
         var frame = probe.Frame;
         var grid = (frame.Columns, frame.Rows.Length, frame.Alternate);
+        // Keep matches and partial prefixes in the first page's coordinates.
+        // The probe's spare drag pin follows the original last row across eviction.
+        int limit = frame.History + frame.Rows.Length, evicted = 0;
+        probe.Drag = new(0, limit - 1);
         // Ours: leave most of a frame for input and paint. Never retain the whole history.
         const int sliceMs = 4;
         long slice = Environment.TickCount64;
@@ -86,7 +90,6 @@ public sealed partial class TerminalNode
 
         int nextRow = 0, matched = 0, next = 0;
         (TerminalPoint Start, TerminalPoint End)? wrapped = null, candidate = null;
-        int limit = frame.History + frame.Rows.Length;
         while (nextRow < limit)
         {
             if (yieldToUI && Environment.TickCount64 - slice >= sliceMs)
@@ -98,7 +101,7 @@ public sealed partial class TerminalNode
             if (probe != _search || grid != (Frame.Columns, Frame.Rows.Length, Frame.Alternate) ||
                 grid != (frame.Columns, frame.Rows.Length, frame.Alternate))
                 return false;
-            int y = nextRow - frame.Top;
+            int y = nextRow - evicted - frame.Top;
             if ((uint)y >= frame.Rows.Length)
                 return false;
             var row = frame.Rows[y];
@@ -120,23 +123,63 @@ public sealed partial class TerminalNode
                     continue;
                 matched = prefix[matched - 1];
                 var start = positions[next];
+                if (start.Row < evicted)
+                    continue;
                 if (wrapped == null || backwards)
                     wrapped = (start, end);
                 if (previous == null || (backwards ? Before(start, previous.Start) : Before(previous.Start, start)))
                 {
                     candidate = (start, end);
                     if (!backwards)
-                        return Reveal(text, Convert(new(start, end), probe, _view));
+                        return RevealHit(start, end);
                 }
             }
             if (!row.Wrap)
                 matched = 0;
             nextRow++;
-            if (y + 1 == frame.Rows.Length && nextRow < limit &&
-                !probe.CaptureRow(nextRow))
+            if (y + 1 != frame.Rows.Length || nextRow >= limit)
+                continue;
+            if (!probe.CaptureRelative(-frame.Rows.Length, NowMs) || probe.Drag is not { } tail)
                 return false;
+            evicted = limit - 1 - tail.Row;
+            // A trimmed page anchor can leave the relative capture past our next row.
+            if (nextRow - evicted < frame.Top)
+            {
+                if (!probe.Capture(int.MaxValue, NowMs) || probe.Drag is not { } last)
+                    return false;
+                evicted = limit - 1 - last.Row;
+                if (nextRow < evicted)
+                {
+                    nextRow = evicted;
+                    matched = 0;
+                }
+            }
+            if (wrapped?.Start.Row < evicted)
+                wrapped = null;
+            if (candidate?.Start.Row < evicted)
+                candidate = null;
         }
-        return Reveal(text, (candidate ?? wrapped) is { } hit ? Convert(new(hit.Start, hit.End), probe, _view) : null);
+        return (candidate ?? wrapped) is { } hit ? RevealHit(hit.Start, hit.End) : Reveal(text, null);
+
+        bool RevealHit(TerminalPoint start, TerminalPoint end)
+        {
+            if (probe.ToEngine(new(0, frame.Top)) == null)
+            {
+                if (!probe.Capture(0, NowMs) || probe.Drag is not { } tail)
+                    return false;
+                evicted = limit - 1 - tail.Row;
+            }
+            if (start.Row < evicted)
+                return Reveal(text, null);
+            var hit = new TerminalSelection(new(start.Column, start.Row - evicted), new(end.Column, end.Row - evicted));
+            // A following view can still show a match that has already scrolled
+            // off the live screen. Refresh before the visibility check in RevealMatch.
+            if (ScrollOffset == 0 || _view?.ToEngine(new(0, Frame.Top)) == null)
+                Refresh();
+            if (grid != (Frame.Columns, Frame.Rows.Length, Frame.Alternate))
+                return false;
+            return Reveal(text, Convert(hit, probe, _view));
+        }
 
         static bool Equal(char a, char b) => char.ToUpperInvariant(a) == char.ToUpperInvariant(b);
         static bool Before(TerminalPoint a, TerminalPoint b) =>
@@ -156,16 +199,12 @@ public sealed partial class TerminalNode
         _query = text;
         if (_view != null)
             _view.Match = match;
-        _match = match;
+        _match = _view?.Match;
         _overlay.InvalidatePaint();
-        if (match == null)
+        if (_match == null)
             return false;
-        var (start, end, _) = match;
-        if (start.Row < Frame.Top || end.Row >= Frame.Top + Frame.Rows.Length)
-        {
-            int spare = Math.Max(0, Frame.Rows.Length - (end.Row - start.Row + 1));
-            Refresh(Math.Max(0, Frame.History - start.Row + spare / 2));
-        }
-        return true;
+        int spare = Math.Max(0, Frame.Rows.Length - (_match.End.Row - _match.Start.Row + 1));
+        Refresh(reveal: spare);
+        return _match != null;
     }
 }

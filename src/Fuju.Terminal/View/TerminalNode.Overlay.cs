@@ -11,17 +11,19 @@ public sealed partial class TerminalNode : IAnimator
     private bool _lit = true;
     private bool Focused => IsFocused && WindowHost?.IsFocused == true;
 
-    private void UpdateTimers()
+    private ulong NowMs => (ulong)Math.Max(0, (long)WindowHost!.Clock.Now.TotalMilliseconds);
+
+    private void UpdateTimers(bool changed)
     {
         var now = WindowHost!.Clock.Now;
         _animationAt = default;
         if (Frame.NextAnimationMs is { } next)
         {
-            ulong ticks = (ulong)Environment.TickCount64;
+            ulong ticks = NowMs;
             // Source: the absolute deadline from the Kitty animation clock.
             _animationAt = now + TimeSpan.FromMilliseconds(next <= ticks ? 1 : Math.Min(next - ticks, 86_400_000));
         }
-        if (_semanticsAt == default && _accessible != null)
+        if (changed && _semanticsDirty && _semanticsAt == default)
             // Ours: expose at most ten viewport changes per second during a burst.
             _semanticsAt = now + TimeSpan.FromMilliseconds(100);
         Schedule();
@@ -93,10 +95,7 @@ public sealed partial class TerminalNode : IAnimator
             ToggleBlink();
         }
         if (_semanticsAt != default && now >= _semanticsAt)
-        {
-            _semanticsAt = default;
             UpdateSemantics();
-        }
         if (_animationAt != default && now >= _animationAt && !reduceMotion)
         {
             _animationAt = default;
@@ -139,15 +138,16 @@ public sealed partial class TerminalNode : IAnimator
             var cursor = owner.Frame.Cursor;
             var cell = owner.CursorCell;
             float pixel = 1 / owner._scale;
-            var color = !owner.Frame.CursorOverride ? context.Theme.Get(TerminalTheme.Cursor) : Color.Argb(cursor.Color);
+            var color = !owner.Frame.CursorOverride || context.Theme.Variant == Theming.ThemeVariant.HighContrast
+                ? context.Theme.Get(TerminalTheme.Cursor) : Color.Argb(cursor.Color);
             if (owner.ScrollOffset == 0 && owner._composition.Length > 0)
             {
-                owner.Shape(WindowHost!.TextSystem, owner._composition, 0);
-                float width = owner._buffer.RunWidths[0];
-                context.FillRect(new Rect(cell.X, cell.Y, width, cell.Height), context.Theme.Get(TerminalTheme.Background));
-                context.DrawGlyphs(owner._buffer.Glyphs, new Point(cell.X, cell.Y + owner._baseline), owner._font.Size, context.Foreground);
-                context.FillRect(new Rect(cell.X, cell.Bottom - pixel, width, pixel), color);
-                context.FillRect(new Rect(cell.X + owner._imeX, cell.Y, Math.Max(pixel, owner._imeWidth), cell.Height),
+                float width = owner._preedit.RunWidths[0], x = owner.PreeditLeft;
+                context.FillRect(new Rect(x, cell.Y, width, cell.Height), owner.DefaultColor(context, true));
+                context.DrawGlyphs(owner._preedit.Glyphs, new Point(x, cell.Y + owner._baseline),
+                    owner._font.Size, owner.DefaultColor(context, false));
+                context.FillRect(new Rect(x, cell.Bottom - pixel, width, pixel), color);
+                context.FillRect(new Rect(x + owner._imeX, cell.Y, Math.Max(pixel, owner._imeWidth), cell.Height),
                     color.WithAlpha(0.5f));
                 return;
             }
@@ -194,8 +194,8 @@ public sealed partial class TerminalNode : IAnimator
                 int left = selection.Rectangle ? Math.Min(a.Column, b.Column) : y + frame.Top == a.Row ? a.Column : 0;
                 int right = selection.Rectangle ? Math.Max(a.Column, b.Column) : y + frame.Top == b.Row ? b.Column : frame.Columns - 1;
                 var cells = frame.Rows[y].Cells;
-                if ((uint)left < cells.Length && cells[left].Width == EngineWidth.SpacerTail) left--;
-                if ((uint)right < cells.Length && cells[right].Width == EngineWidth.Wide) right++;
+                if (left > 0 && left < cells.Length && cells[left].Width == EngineWidth.SpacerTail) left--;
+                if (right >= 0 && right + 1 < cells.Length && cells[right].Width == EngineWidth.Wide) right++;
                 context.FillRect(new Rect(left * owner._width, y * owner._height, (right - left + 1) * owner._width, owner._height), tint);
             }
         }

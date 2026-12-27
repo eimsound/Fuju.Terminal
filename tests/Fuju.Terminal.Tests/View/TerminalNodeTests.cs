@@ -16,6 +16,216 @@ public sealed class TerminalNodeTests
         new() { ResizePolicy = TerminalResizePolicy.Manual, Columns = 16, Rows = rows };
 
     [TestMethod]
+    public async Task ModifiersPreserveSelectionAndHistoryUntilCompositionBegins()
+    {
+        var connection = new Connection();
+        await using var session = new TerminalSession(connection, FixedGrid(2));
+        await session.FeedAsync("old\r\nmiddle\r\nlast");
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session).FontSize(16).LineHeight(20).TestId("term"));
+        ui.Focus("term");
+        var node = ui.Find<TerminalNode>();
+        node.ScrollBy(1);
+        node.Selection = new(new(0, 0), new(2, 0));
+        Assert.IsFalse(ui.Window.Press(NamedKey.Control, KeyModifiers.Control));
+        Assert.IsFalse(ui.Window.Press(NamedKey.Shift, KeyModifiers.Shift));
+        Assert.IsFalse(ui.Window.Press(NamedKey.Meta, KeyModifiers.Meta));
+        Assert.IsFalse(ui.Window.Press('f', KeyModifiers.Meta));
+        Assert.AreEqual("old", node.SelectedText);
+        Assert.AreEqual(1, node.ScrollOffset);
+
+        ui.Window.CompositionStart();
+        Assert.AreEqual(0, node.ScrollOffset);
+        Assert.IsNull(node.Selection);
+        ui.Window.CompositionUpdate("ni", 2, 0);
+        node.ScrollBy(1);
+        node.Selection = new(new(0, 0), new(2, 0));
+        Assert.AreEqual(1, node.ScrollOffset);
+        ui.Window.CompositionUpdate("ni", 2, 0);
+        Assert.AreEqual(0, node.ScrollOffset);
+        Assert.IsNull(node.Selection);
+        Assert.AreEqual(new Rect(48, 20, 8, 20), ((ITextInputTarget)node).CaretBounds);
+        ui.Window.CompositionEnd();
+        ui.Await(session.SendTextAsync("!"));
+        Assert.AreEqual("!", connection.Input);
+    }
+
+    [TestMethod]
+    public async Task MacCommandChordsReachTheHostAndUncommittedOptionFallsBack()
+    {
+        var connection = new Connection();
+        await using var session = new TerminalSession(connection, FixedGrid());
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session).TestId("term"),
+            new TestOptions { PrimaryModifier = KeyModifiers.Meta });
+        ui.Focus("term");
+        Assert.IsFalse(ui.Window.Press('w', KeyModifiers.Meta));
+        ui.Window.Press('x', KeyModifiers.Alt);
+        ui.Await(session.SendTextAsync("!"));
+        Assert.AreEqual("\ex!", connection.Input);
+    }
+
+    [TestMethod]
+    public async Task HighContrastOverridesProgramColorsAndPreservesInverse()
+    {
+        await using var session = new TerminalSession(FixedGrid());
+        await session.FeedAsync("\e]10;#ff0000\a\e]11;#ffffff\a\e]12;#ff0000\aA" +
+            "\e[38;2;255;255;255;48;5;231;4;58;2;255;0;0mB\e[7mC");
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session), new TestOptions { PaintsIntoSink = true });
+        ui.SetThemeMode(ThemeMode.HighContrast);
+        var node = ui.Find<TerminalNode>();
+        string text = ui.Sink.Describe(node.Children[3]);
+        StringAssert.Contains(text, "color=rgba(1,1,1,1)");
+        StringAssert.Contains(text, "color=rgba(0.125,0.125,0.125,1)");
+        StringAssert.Contains(ui.Sink.Describe(node.Children[1]), "bg=rgba(0.125,0.125,0.125,1)");
+        StringAssert.Contains(ui.Sink.Describe(node.Children[5]), "border=rgba(1,1,1,1)");
+        Assert.IsFalse(ui.Sink.Describe(node).Contains("rgba(1,0,0,1)", StringComparison.Ordinal));
+        ui.Audit();
+    }
+
+    [TestMethod]
+    public async Task DottedUnderlineClipsToTheViewportAndBoundsQuadsOnWideManualGrids()
+    {
+        await using var session = new TerminalSession(new TerminalSessionOptions
+            { ResizePolicy = TerminalResizePolicy.Manual, Columns = 4096, Rows = 2 });
+        await session.FeedAsync("\e[4:4m" + new string(' ', 4096));
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session), new Size(300, 60),
+            new TestOptions { PaintsIntoSink = true });
+        var row = ui.Find<TerminalNode>().Children[3].Children[0];
+        int Quads() => ui.Sink.Describe(row).AsSpan().Count("FillQuad".AsSpan());
+
+        Assert.AreEqual(100, Quads());
+        ui.Window.Resize(new Size(3072, 60), 1);
+        ui.RunUntilIdle();
+        Assert.IsTrue(Quads() is > 100 and <= 512);
+    }
+
+    [TestMethod]
+    public async Task CombiningSpaceAndAdjacentRtlInksShapeSeparately()
+    {
+        await using var session = new TerminalSession(FixedGrid());
+        await session.FeedAsync(" \u0301\r\n\e[38;2;255;0;0mאב\e[38;2;0;255;0mגד");
+        var fonts = new TestTextSystem { Runs = [] };
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session).Direction(LayoutDirection.RightToLeft),
+            new TestOptions { TextSystem = fonts, PaintsIntoSink = true });
+        var plane = ui.Find<TerminalNode>().Children[3];
+        StringAssert.Contains(ui.Sink.Describe(plane.Children[0]), "glyphs=2");
+        string row = ui.Sink.Describe(plane.Children[1]);
+        StringAssert.Contains(row, "glyphs=2 color=rgba(1,0,0,1)");
+        StringAssert.Contains(row, "glyphs=2 color=rgba(0,1,0,1)");
+        Assert.AreEqual(2, fonts.Runs[^1].Length);
+        Assert.AreEqual(2, fonts.Runs[^2].Length);
+        ui.Audit();
+    }
+
+    [TestMethod]
+    public async Task ImagesOverTheRendererAxisLimitNeverReachTheAtlas()
+    {
+        await using var session = new TerminalSession(FixedGrid());
+        // Keep the image within the engine's limits but over this renderer's limit.
+        string data = Convert.ToBase64String(new byte[513 * 4]);
+        await session.FeedAsync($"\e_Ga=T,f=32,i=1,s=513,v=1,c=1,r=1,q=2;{data}\e\\");
+        using var probe = session.Attach(() => { });
+        Assert.IsTrue(probe.Capture());
+        Assert.AreEqual(1, probe.Frame.Images.Length);
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session), new TestOptions { MaxTextureSize = 512 });
+        ui.Audit();
+    }
+
+    [TestMethod]
+    public async Task KittyAnimationUsesTheWindowClock()
+    {
+        await using var session = new TerminalSession(FixedGrid());
+        await session.FeedAsync("\e_Ga=T,f=32,i=2,s=1,v=1,q=2;/wAA/w==\e\\" +
+            "\e_Ga=f,f=32,i=2,s=1,v=1,z=40,q=2;AAD//w==\e\\" +
+            "\e_Ga=a,i=2,r=1,z=30,q=2\e\\\e_Ga=a,i=2,s=3,q=2\e\\");
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session), new TestOptions { PaintsIntoSink = true });
+        var images = ui.Find<TerminalNode>().Children[4];
+        string initial = ui.Sink.Describe(images);
+        StringAssert.Contains(initial, "DrawImage");
+        ui.AdvanceTime(TimeSpan.FromMilliseconds(20));
+        Assert.AreEqual(initial, ui.Sink.Describe(images));
+        ui.AdvanceTime(TimeSpan.FromMilliseconds(15));
+        Assert.AreNotEqual(initial, ui.Sink.Describe(images));
+    }
+
+    [TestMethod]
+    public async Task AccessibleScrollAndSelectionUseTheVisibleRows()
+    {
+        await using var session = new TerminalSession(FixedGrid(2));
+        await session.FeedAsync("older\r\nmiddle\r\nlast");
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session).LineHeight(20));
+        AccessibleElement Read() => ui.FindAccessible(SemanticRole.Terminal, "Terminal");
+        var live = Read();
+        Assert.IsTrue(double.IsNaN(live.ScrollX) && double.IsNaN(live.ScrollXMax));
+        Assert.AreEqual(20d, live.ScrollY);
+        Assert.AreEqual(20d, live.ScrollYMax);
+        Assert.IsTrue(ui.PerformAccessibilityAction(live, SemanticAction.ScrollUp));
+        var past = Read();
+        Assert.AreEqual(0d, past.ScrollY);
+        Assert.AreEqual(-1, past.SelectionAnchor);
+        Assert.IsTrue(ui.PerformAccessibilityAction(past, new SemanticActionRequest(SemanticAction.SetTextSelection)
+            { SelectionAnchor = 1, SelectionFocus = 4 }));
+        Assert.AreEqual("lde", ui.Find<TerminalNode>().SelectedText);
+        Assert.IsTrue(ui.PerformAccessibilityAction(Read(), SemanticAction.ScrollDown));
+        Assert.AreEqual(20d, Read().ScrollY);
+    }
+
+    [TestMethod]
+    public async Task PointerGesturesKeepWordAndLineSelectionsAndRouteWheelByScreen()
+    {
+        var connection = new Connection();
+        await using var session = new TerminalSession(connection, FixedGrid(2));
+        await session.FeedAsync("old\r\none two\r\n\e]8;;https://example.com\a界\e]8;;\a");
+        string? link = null;
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session).FontSize(16).LineHeight(20)
+            .CopyOnSelect().OnHyperlinkRequested(target => link = target));
+        var node = ui.Find<TerminalNode>();
+        var point = new Point(12, 5);
+        var neighbor = new Point(20, 5);
+        bool handled = true;
+        node.OnScroll(args => handled = args.Handled);
+        ui.Window.Scroll(point, 16, 0);
+        Assert.IsFalse(handled);
+        ui.Window.Down(point, clickCount: 2);
+        ui.Window.Move(neighbor);
+        ui.Window.Up(neighbor, clickCount: 2);
+        Assert.AreEqual("one", node.SelectedText);
+        Assert.AreEqual("one", ui.Platform.TestClipboard.Text);
+        ui.Window.Down(point, clickCount: 3);
+        ui.Window.Move(neighbor);
+        ui.Window.Up(neighbor, clickCount: 3);
+        Assert.AreEqual("one two", node.SelectedText);
+        Assert.AreEqual("one two", ui.Platform.TestClipboard.Text);
+        ui.Window.Down(point);
+        ui.Window.Move(neighbor);
+        Assert.AreEqual("ne", node.SelectedText);
+        ui.Window.Move(point);
+        ui.Window.Up(point);
+        Assert.AreEqual("n", node.SelectedText);
+        ui.Window.Down(point);
+        ui.Window.Up(point);
+        Assert.IsNull(node.Selection);
+        ui.Window.Down(point);
+        ui.Window.Pointer(new PointerEvent(PointerEventKind.Cancel, point, PointerButton.Primary));
+        ui.Window.Move(new(40, 5));
+        Assert.IsNull(node.Selection);
+        ui.Window.Down(new(12, 25), modifiers: KeyModifiers.Control);
+        ui.Window.Up(new(12, 25), modifiers: KeyModifiers.Control);
+        Assert.AreEqual("https://example.com", link);
+        ui.Window.Scroll(point, 0, -10);
+        Assert.IsTrue(handled);
+        Assert.AreEqual(0, node.ScrollOffset);
+        ui.Window.Scroll(point, 0, -10);
+        Assert.AreEqual(1, node.ScrollOffset);
+        ui.Window.Scroll(point, 0, 20);
+        Assert.AreEqual(0, node.ScrollOffset);
+        ui.Await(session.FeedAsync("\e[?1049h\e[?1007h"));
+        node.ScrollToBottom();
+        ui.Window.Scroll(point, 0, -20);
+        ui.Await(session.SendTextAsync("!"));
+        Assert.AreEqual("\e[A!", connection.Input);
+    }
+
+    [TestMethod]
     public async Task ApplicationColorsOverrideThePaintedThemeUntilReset()
     {
         var connection = new Connection();
@@ -131,9 +341,9 @@ public sealed class TerminalNodeTests
     {
         await using var session = new TerminalSession(FixedGrid(2));
         await session.FeedAsync("oldest\r\nsecond\r\nthird\r\nnewest");
-        using (var ui = UITest.Mount(() => TerminalUI.Terminal(session)))
+        var live = TerminalUI.Terminal(session);
+        using (var ui = UITest.Mount(() => live))
         {
-            var live = ui.Find<TerminalNode>();
             var history = TerminalUI.Terminal(session).CopyOnSelect().FontSize(16).Padding(4);
             var other = ui.Host.OpenWindow(new Window("History", new Size(200, 100), () => history));
             var window = ui.Platform.Windows[^1];
@@ -150,7 +360,7 @@ public sealed class TerminalNodeTests
             other.Close();
             ui.Await(session.FeedAsync("\r\nmore"));
         }
-        using var next = UITest.Mount(() => TerminalUI.Terminal(session));
+        using var next = UITest.Mount(() => live);
         Assert.IsTrue(next.Find<TerminalNode>().Search("more"));
     }
 
@@ -173,6 +383,27 @@ public sealed class TerminalNodeTests
         Assert.IsFalse(ui.Await(obsolete));
         Assert.IsTrue(ui.Await(current));
         Assert.AreEqual(2, view.ScrollOffset);
+    }
+
+    [TestMethod]
+    public async Task ScrollAndRevealUseHistoryAheadOfTheQueuedRefresh()
+    {
+        await using var session = new TerminalSession(FixedGrid(2));
+        await session.FeedAsync("first\r\nsecond\r\nthird\r\nfourth");
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session));
+        var view = ui.Find<TerminalNode>();
+        view.ScrollBy(1);
+        // Hold the UI thread until output is in the buffer, leaving its wake queued.
+        session.FeedAsync("\r\nfifth").GetAwaiter().GetResult();
+        view.ScrollBy(1);
+        Assert.AreEqual(3, view.ScrollOffset);
+        session.FeedAsync("\r\nsixth").GetAwaiter().GetResult();
+        Assert.IsTrue(view.Search("third", backwards: true));
+        Assert.AreEqual(2, view.ScrollOffset);
+        view.ScrollToBottom();
+        session.FeedAsync("\r\nseventh").GetAwaiter().GetResult();
+        Assert.IsTrue(view.Search("fifth"));
+        Assert.AreEqual(1, view.ScrollOffset);
     }
 
     [TestMethod]

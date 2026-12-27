@@ -31,6 +31,7 @@ public static class TerminalTheme
 
     private static ColorToken[] CreatePalette()
     {
+        // Ours: default ANSI colors for light and dark terminal surfaces.
         ReadOnlySpan<uint> light =
         [
             0x131619, 0xA33037, 0x47652C, 0x865600, 0x225789, 0x72357A, 0x006762, 0xA9ADB0,

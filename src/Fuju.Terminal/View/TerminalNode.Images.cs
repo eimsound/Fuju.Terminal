@@ -58,7 +58,8 @@ public sealed partial class TerminalNode
             _placements = new EnginePlacement[images.Length];
         var sorted = _placements.AsSpan(0, images.Length);
         images.CopyTo(sorted);
-        sorted.Sort(static (a, b) => a.Z != b.Z ? a.Z.CompareTo(b.Z) : a.ImageId.CompareTo(b.ImageId));
+        sorted.Sort(static (a, b) => a.Z != b.Z ? a.Z.CompareTo(b.Z) :
+            a.ImageId != b.ImageId ? a.ImageId.CompareTo(b.ImageId) : a.PlacementId.CompareTo(b.PlacementId));
 
         foreach (var texture in _textures.Values)
             texture.Visible = false;
@@ -66,16 +67,16 @@ public sealed partial class TerminalNode
         foreach (ref readonly var p in sorted)
         {
             _textures.TryGetValue(p.ImageId, out var texture);
-            if (texture?.Visible == true)
+            if (texture?.Visible == true || (_unavailable.TryGetValue(p.ImageId, out var failed) && failed == p.Generation))
                 continue;
             if (texture?.Generation != p.Generation)
             {
-                if (!LoadPixels(p, available, out int width, out int height))
+                if (!LoadPixels(p, available, out int width, out int height, out var pixels))
                 {
                     _unavailable[p.ImageId] = p.Generation;
                     continue;
                 }
-                var bytes = _pixels.AsSpan(0, width * height * 4);
+                var bytes = pixels.AsSpan(0, width * height * 4);
                 if (texture != null && texture.Bitmap.Width == width && texture.Bitmap.Height == height)
                 {
                     texture.Bitmap.Update(bytes);
@@ -110,8 +111,9 @@ public sealed partial class TerminalNode
 
     // Ghostty stores decoded samples. Expand in reverse so the same scratch
     // array can hold a short source and its premultiplied RGBA result.
-    private bool LoadPixels(in EnginePlacement placement, int available, out int width, out int height)
+    private bool LoadPixels(in EnginePlacement placement, int available, out int width, out int height, out byte[] pixels)
     {
+        pixels = _pixels;
         width = height = 0;
         bool copied = _view!.CopyPixels(placement, _pixels, out var image);
         int channels = image.Format switch
@@ -123,23 +125,30 @@ public sealed partial class TerminalNode
             _ => 0
         };
         ulong count = (ulong)image.Width * image.Height;
-        if (channels == 0 || count == 0 || count > (uint)available / 4 || image.ByteCount != (int)count * channels)
+        var window = WindowHost!.Window;
+        int limit = window.PaintSink?.MaxImageSize ?? window.Renderer.MaxTextureSize;
+        if (image.Width > limit || image.Height > limit || channels == 0 || count == 0 ||
+            count > (uint)available / 4 || image.ByteCount != (int)count * channels)
             return false;
         width = (int)image.Width;
         height = (int)image.Height;
-        if (_pixels.Length < (int)count * 4)
-            Array.Resize(ref _pixels, (int)count * 4);
-        if (!copied && !_view.CopyPixels(placement, _pixels, out _))
+        if (pixels.Length < (int)count * 4)
+        {
+            Array.Resize(ref pixels, (int)count * 4);
+            if (pixels.Length <= 64 * 1024)
+                _pixels = pixels;
+        }
+        if (!copied && !_view.CopyPixels(placement, pixels, out _))
             return false;
         for (int i = (int)count - 1; i >= 0; i--)
         {
             int src = i * channels;
-            int alpha = channels is 2 or 4 ? _pixels[src + channels - 1] : 255;
-            int r = _pixels[src], g = channels > 2 ? _pixels[src + 1] : r, b = channels > 2 ? _pixels[src + 2] : r;
-            _pixels[4 * i] = (byte)((r * alpha + 127) / 255);
-            _pixels[4 * i + 1] = (byte)((g * alpha + 127) / 255);
-            _pixels[4 * i + 2] = (byte)((b * alpha + 127) / 255);
-            _pixels[4 * i + 3] = (byte)alpha;
+            int alpha = channels is 2 or 4 ? pixels[src + channels - 1] : 255;
+            int r = pixels[src], g = channels > 2 ? pixels[src + 1] : r, b = channels > 2 ? pixels[src + 2] : r;
+            pixels[4 * i] = (byte)((r * alpha + 127) / 255);
+            pixels[4 * i + 1] = (byte)((g * alpha + 127) / 255);
+            pixels[4 * i + 2] = (byte)((b * alpha + 127) / 255);
+            pixels[4 * i + 3] = (byte)alpha;
         }
         return true;
     }

@@ -12,6 +12,7 @@ public sealed partial class TerminalNode
     private InheritedFont _font;
     private (int Columns, int Rows, int CellWidth, int CellHeight)? _measured;
     private float _width = 8, _height = 16, _baseline, _scale = 1;
+    private bool _unboundedWidth, _unboundedHeight;
     private Point _origin;
     private Size _viewport;
     private int _cellWidth = 8, _cellHeight = 16;
@@ -30,6 +31,9 @@ public sealed partial class TerminalNode
         var grid = pass.Grid;
         var system = pass.TextSystem;
         var previousFont = _font;
+        var previousLayout = (_viewport, _origin, _scale, _baseline);
+        _unboundedWidth = !constraints.HasBoundedWidth;
+        _unboundedHeight = !constraints.HasBoundedHeight;
         float previousWidth = _width, previousHeight = _height;
         _scale = grid.Scale;
         _origin = new(padding.Left, padding.Top);
@@ -60,24 +64,33 @@ public sealed partial class TerminalNode
         }
 
         bool reflow = _font.Font != previousFont.Font || _font.Size != previousFont.Size ||
-            _font.Features != previousFont.Features || _font.Language != previousFont.Language ||
+            _font.Weight != previousFont.Weight || _font.IsItalic != previousFont.IsItalic ||
+            !Equals(_font.Features, previousFont.Features) || _font.Language != previousFont.Language ||
             previousWidth != _width || previousHeight != _height;
+        bool repaint = reflow || previousLayout != (_viewport, _origin, _scale, _baseline);
+        if (reflow && _composition.Length != 0)
+        {
+            Shape(system, _composition, 0, _preedit);
+            MeasurePreedit();
+        }
         foreach (Node child in Children)
         {
             if (reflow && child is RowPlane plane)
                 plane.ResetRows();
             child.Measure(pass, Constraints.Tight(_viewport));
             child.SetPosition(_origin);
-            child.InvalidatePaint();
+            if (repaint)
+                child.InvalidatePaint();
         }
         return _viewport;
     }
 
-    private void Shape(ITextSystem system, ReadOnlySpan<char> text, int face)
+    private void Shape(ITextSystem system, ReadOnlySpan<char> text, int face, GlyphBuffer? buffer = null)
     {
-        _buffer.Clear();
+        buffer ??= _buffer;
+        buffer.Clear();
         system.ShapeRun(text, new ShapingRun(0, text.Length, _faces[face], _font.Size, 0,
-            _font.Language, _font.Features ?? FontFeatures.NoLigatures), _buffer);
+            _font.Language, _font.Features ?? FontFeatures.NoLigatures), buffer);
     }
 
     /// <inheritdoc/>
@@ -99,7 +112,7 @@ public sealed partial class TerminalNode
             _view.SetColors(Pack(context.Foreground), Pack(bg), Pack(context.Theme.Get(TerminalTheme.Cursor)),
                 bg.R * 0.2126f + bg.G * 0.7152f + bg.B * 0.0722f < 0.5f, palette);
         }
-        if (Frame.BackgroundOverride)
+        if (Frame.BackgroundOverride && context.Theme.Variant != Theming.ThemeVariant.HighContrast)
             context.FillRect(new Rect(default, Bounds.Size), Color.Argb(Frame.Background));
     }
 
@@ -112,16 +125,29 @@ public sealed partial class TerminalNode
         return 0xff000000u | (Channel(color.R) << 16) | (Channel(color.G) << 8) | Channel(color.B);
     }
 
-    private void Refresh(int? offset = null)
+    private void Refresh(int? offset = null, int? delta = null, int? reveal = null)
     {
         if (_view == null)
             return;
         var frame = Frame;
         var previous = (frame.Foreground, frame.Background, frame.ForegroundOverride, frame.BackgroundOverride, frame.PaletteOverrides);
-        var viewport = (frame.Top, frame.Columns, frame.Rows.Length, frame.Alternate);
-        if (!_view.Capture(offset))
-            return; // Synchronized output keeps the entire previous frame intact.
+        var viewport = (frame.Top, frame.Columns, Rows: frame.Rows.Length, frame.Alternate);
+        var caret = (frame.Cursor.X, frame.Cursor.Y, frame.Cursor.Visible, frame.History);
+        bool canWrite = CanWrite;
+        if (_lastCanWrite != canWrite)
+        {
+            _lastCanWrite = canWrite;
+            InvalidateSemantics();
+        }
+        bool captured = delta is int rows ? _view.CaptureRelative(rows, NowMs) :
+            reveal is int spare ? _view.RevealMatch(spare, NowMs) : _view.Capture(offset, NowMs);
+        if (!captured)
+            return;
 
+        if ((_unboundedWidth && viewport.Columns != frame.Columns) ||
+            (_unboundedHeight && viewport.Rows != frame.Rows.Length))
+            InvalidateLayout();
+        var selection = _selection;
         _selection = _view.Selection;
         _match = _view.Match;
         if (_cellWidth != _view.CellWidth || _cellHeight != _view.CellHeight)
@@ -140,6 +166,7 @@ public sealed partial class TerminalNode
             foreach (var row in _text.Children)
                 row.InvalidatePaint();
         }
+        bool changed = false;
         foreach (int y in frame.DirtyRows)
         {
             var text = (RowNode)_text.Children[y];
@@ -147,11 +174,15 @@ public sealed partial class TerminalNode
                 continue;
             _backgrounds.Children[y].InvalidatePaint();
             text.Dirty();
+            changed = true;
         }
         UpdateImages();
+        _semanticsDirty |= changed && _accessible != null;
         if (_accessible != null && viewport != (frame.Top, frame.Columns, frame.Rows.Length, frame.Alternate))
             UpdateSemantics();
-        UpdateTimers();
+        else if (selection != _selection || caret != (frame.Cursor.X, frame.Cursor.Y, frame.Cursor.Visible, frame.History))
+            InvalidateSemantics();
+        UpdateTimers(changed);
         _overlay.InvalidatePaint();
     }
 

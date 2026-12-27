@@ -43,10 +43,10 @@ public sealed class MainApp : App
             }
         }
 
-        // Only a desktop shell needs to wait for a child process on exit.
+        // Give the shell time to exit without blocking shutdown indefinitely.
         Ending += log.Dispose;
         if (shell != null)
-            Ending += () => shell.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            Ending += () => shell.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2));
 
         return new Window("Terminal Sample", new Size(840, 600), () =>
         {

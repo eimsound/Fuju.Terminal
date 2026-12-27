@@ -6,6 +6,7 @@ namespace Fuju.Terminal;
 public sealed partial class TerminalNode
 {
     private ViewportText? _accessible;
+    private bool _semanticsDirty, _lastCanWrite;
 
     /// <inheritdoc/>
     protected override SemanticRole SemanticRoleHint => SemanticRole.Terminal;
@@ -15,6 +16,8 @@ public sealed partial class TerminalNode
 
     private void UpdateSemantics()
     {
+        _semanticsAt = default;
+        _semanticsDirty = false;
         if (_accessible != null)
         {
             _accessible.Lines.Read(Frame);
@@ -28,16 +31,21 @@ public sealed partial class TerminalNode
     {
         if (_view == null)
             return;
+        if (_semanticsDirty)
+            UpdateSemantics();
         var lines = (_accessible ??= new(this)).Lines;
-        semantics.ReadOnly(!CanWrite).Scroll(0, 0, Frame.Top, Frame.History)
-            .Actions(SemanticActions.ScrollDown | SemanticActions.ScrollUp | SemanticActions.SetTextSelection);
+        var actions = SemanticActions.SetTextSelection;
+        if (Frame.History > 0)
+            actions |= SemanticActions.ScrollDown | SemanticActions.ScrollUp;
+        semantics.ReadOnly(!CanWrite).Scroll(double.NaN, double.NaN, Frame.Top * _height, Frame.History * _height)
+            .Actions(actions);
         if (Selection is { } selection)
         {
             int a = lines.Index(selection.Start), b = lines.Index(selection.End);
             semantics.TextSelection(a > b ? lines.Index(selection.Start, true) : a,
                 a > b ? b : lines.Index(selection.End, true));
         }
-        else
+        else if (Frame.Cursor.Visible)
         {
             int index = lines.Index(new(Frame.Cursor.X, Frame.Top + Frame.Cursor.Y));
             semantics.TextSelection(index, index);
@@ -84,7 +92,7 @@ public sealed partial class TerminalNode
     private sealed class ViewportSource : TextSource
     {
         private CellText[] _lines = [];
-        private int[] _starts = [];
+        private int[] _starts = [], _ends = [];
         internal int Top { get; private set; }
         internal int Columns { get; private set; }
 
@@ -96,6 +104,7 @@ public sealed partial class TerminalNode
             {
                 _lines = [new()];
                 _starts = [0];
+                _ends = [0];
             }
         }
 
@@ -108,6 +117,7 @@ public sealed partial class TerminalNode
             {
                 Array.Resize(ref _lines, count);
                 Array.Resize(ref _starts, count);
+                Array.Resize(ref _ends, count);
             }
 
             int start = 0;
@@ -118,6 +128,7 @@ public sealed partial class TerminalNode
                 line.Clear();
                 for (int x = 0; x < Columns; x++)
                     line.Append(frame.Rows[y], x);
+                _ends[y] = Columns > 0 && frame.Rows[y].Cells[^1].Width == EngineWidth.SpacerHead ? Columns - 1 : Columns;
                 start += line.Length + 1;
             }
         }
@@ -130,7 +141,7 @@ public sealed partial class TerminalNode
         internal int Column(int paragraph, int index)
         {
             int offset = index - _starts[paragraph];
-            return offset >= _lines[paragraph].Length ? Columns : _lines[paragraph].Column(offset);
+            return offset >= _lines[paragraph].Length ? _ends[paragraph] : _lines[paragraph].Column(offset);
         }
 
         internal TerminalPoint PointAt(int index)

@@ -61,7 +61,7 @@ internal sealed class TerminalSymbols
 
         if (scalar >= 0x2800)
         {
-            ReadOnlySpan<int> bits = [1, 8, 2, 16, 4, 32, 64, 128];
+            ReadOnlySpan<byte> bits = [1, 8, 2, 16, 4, 32, 64, 128];
             int size = Math.Max(1, Math.Min(w / 3, h / 6));
             for (int i = 0; i < bits.Length; i++)
             {
@@ -86,7 +86,7 @@ internal sealed class TerminalSymbols
             else if (block == 21) Fill(w - Math.Max(1, w / 8), 0, w, h);
             else
             {
-                ReadOnlySpan<int> quadrants = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14];
+                ReadOnlySpan<byte> quadrants = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14];
                 int mask = quadrants[block - 22];
                 if ((mask & 1) != 0) Fill(0, 0, w / 2, h / 2);
                 if ((mask & 2) != 0) Fill(w / 2, 0, w, h / 2);
@@ -139,13 +139,30 @@ internal sealed class TerminalSymbols
             bool horizontal = arm < 2;
             int thickness = weight == 2 ? 2 * t : t;
             int pos = ((horizontal ? h : w) - thickness) / 2;
+            int cross = horizontal ? arms >> 4 : arms & 15;
+            int extent = horizontal ? w : h;
+            bool positive = (arm & 1) != 0;
+            int joint = (cross & 3) == 2 || (cross >> 2) == 2 ? 2 * t : t;
+            int center = (extent - joint) / 2;
             for (int i = weight == 3 ? -1 : 0; i <= 1; i += 2)
             {
                 int p = pos + i * t;
+                int end = positive ? center : center + joint;
+                if (weight == 3 && cross is 3 or 12 or 15)
+                {
+                    // Inner strokes turn at the near rail. Only outer corners
+                    // extend across the gap to the far rail.
+                    int adjacent = i < 0 ? cross & 3 : cross >> 2;
+                    if (adjacent == 3)
+                        end = positive ? center + t : center;
+                    else if (adjacent == 0 && ((arms >> (2 * (arm ^ 1))) & 3) == 0)
+                        end += positive ? -t : t;
+                }
+                int start = positive ? end : 0, stop = positive ? extent : end;
                 if (horizontal)
-                    Fill(arm == 0 ? 0 : cx, p, arm == 0 ? cx + t : w, p + thickness);
+                    Fill(start, p, stop, p + thickness);
                 else
-                    Fill(p, arm == 2 ? 0 : cy, p + thickness, arm == 2 ? cy + t : h);
+                    Fill(p, start, p + thickness, stop);
             }
         }
     }

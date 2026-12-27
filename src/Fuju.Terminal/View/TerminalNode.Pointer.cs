@@ -9,6 +9,7 @@ public sealed partial class TerminalNode
     private uint _pointerId;
     private EngineButton _button;
     private bool _rectangle;
+    private bool _dragged;
     private float _wheelX, _wheelY;
 
     private TerminalPoint CellAt(Point local) => new(
@@ -27,16 +28,25 @@ public sealed partial class TerminalNode
             mods, action == EngineMouseAction.Motion && button != EngineButton.None));
     }
 
+    private string? Hyperlink(TerminalPoint point)
+    {
+        int column = point.Column;
+        if (column > 0 && Frame.Rows[point.Row - Frame.Top].Cells[column].Width == EngineWidth.SpacerTail)
+            column--;
+        return _view!.Hyperlink(column, point.Row);
+    }
+
     private void Press(PointerEventArgs args)
     {
         if (_view == null || Frame.Columns == 0)
             return;
+        _dragged = false;
         Focus();
         var point = CellAt(args.Position);
         if (args.Button == PointerButton.Primary && (args.Modifiers & (KeyModifiers.Control | KeyModifiers.Meta)) != 0 &&
             args.Position.X >= _origin.X && args.Position.X < _origin.X + Frame.Columns * _width &&
             args.Position.Y >= _origin.Y && args.Position.Y < _origin.Y + Frame.Rows.Length * _height &&
-            _link != null && _view!.Hyperlink(point.Column, point.Row) is { } target)
+            _link != null && Hyperlink(point) is { } target)
         {
             args.Handled = true;
             _link(target);
@@ -58,7 +68,7 @@ public sealed partial class TerminalNode
         else if (args.Button == PointerButton.Primary)
         {
             _button = EngineButton.None;
-            _view!.Drag = point;
+            _view!.Drag = args.ClickCount >= 2 ? null : point;
             _rectangle = (args.Modifiers & KeyModifiers.Alt) != 0;
             Selection = args.ClickCount switch
             {
@@ -106,6 +116,12 @@ public sealed partial class TerminalNode
             return;
         if (released)
             _observer!.Pressed = null;
+        if (e.Kind == PointerEventKind.Cancel)
+        {
+            _dragged = false;
+            if (_view != null)
+                _view.Drag = null;
+        }
         if (!IsEffectivelyEnabled || _view == null || Frame.Columns == 0)
             return;
         var point = PointFromWindow(e.Position);
@@ -120,8 +136,12 @@ public sealed partial class TerminalNode
             ScrollBy(point.Y < _origin.Y ? 1 : -1);
         var end = CellAt(point);
         // Trimmed history can carry the anchor out of the buffer before the next capture.
-        if (_view!.Drag is { } anchor && !anchor.Equals(end) && InBuffer(anchor) && InBuffer(end))
-            Selection = new(anchor, end, _rectangle);
+        if (_view!.Drag is { } anchor && InBuffer(anchor) && InBuffer(end))
+        {
+            _dragged |= !anchor.Equals(end);
+            if (_dragged)
+                Selection = new(anchor, end, _rectangle);
+        }
         if (released)
             _view.Drag = null;
         if (released && _copyOnSelect && Selection != null)
@@ -146,12 +166,17 @@ public sealed partial class TerminalNode
             for (int i = 0; i < Math.Abs(horizontal); i++)
                 Mouse(EngineMouseAction.Press, horizontal < 0 ? EngineButton.WheelLeft : EngineButton.WheelRight, local, args.Modifiers);
         }
+        else if (vertical == 0)
+        {
+            args.Handled = args.DeltaY != 0;
+            return;
+        }
         else if (Frame.Alternate && CanWrite && _view!.Mode(1007))
         {
             for (int i = 0; i < Math.Abs(vertical); i++)
                 Observe(Session.SendKeyAsync(vertical < 0 ? KeyCode.ArrowUp : KeyCode.ArrowDown));
         }
-        else if (vertical != 0)
+        else
             ScrollBy(-vertical);
         args.Handled = true;
     }
