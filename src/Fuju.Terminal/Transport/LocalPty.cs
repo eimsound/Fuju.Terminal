@@ -49,6 +49,8 @@ public sealed class LocalPty : ITerminalTransport
         if (!IsSupported)
             throw new PlatformNotSupportedException("Local pseudoterminals are unavailable.");
         options ??= new LocalPtyOptions();
+        ArgumentNullException.ThrowIfNull(options.Arguments);
+        ArgumentNullException.ThrowIfNull(options.Environment);
         ValidateSize(options.Columns, options.Rows, options.CellWidth, options.CellHeight);
 
         bool windows = OperatingSystem.IsWindows();
@@ -56,12 +58,18 @@ public sealed class LocalPty : ITerminalTransport
         foreach (DictionaryEntry item in Environment.GetEnvironmentVariables())
         {
             string key = (string)item.Key;
-            if (key is "TERM_PROGRAM" or "TERM_PROGRAM_VERSION" or "WT_SESSION" or "WT_PROFILE_ID" or
-                "VTE_VERSION" or "GHOSTTY_RESOURCES_DIR" or "WEZTERM_PANE" or "WEZTERM_UNIX_SOCKET" ||
-                key.StartsWith("KITTY_", StringComparison.Ordinal))
+            if (key.StartsWith("KITTY_", windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                 continue;
             env[key] = (string)item.Value!;
         }
+        env.Remove("TERM_PROGRAM");
+        env.Remove("TERM_PROGRAM_VERSION");
+        env.Remove("WT_SESSION");
+        env.Remove("WT_PROFILE_ID");
+        env.Remove("VTE_VERSION");
+        env.Remove("GHOSTTY_RESOURCES_DIR");
+        env.Remove("WEZTERM_PANE");
+        env.Remove("WEZTERM_UNIX_SOCKET");
         if (!windows)
             env["TERM"] = "xterm-256color";
         foreach (var (key, value) in options.Environment)
@@ -78,12 +86,14 @@ public sealed class LocalPty : ITerminalTransport
             }
         }
 
-        string file = options.FileName ?? (windows
-            ? env.GetValueOrDefault("ComSpec") ?? Path.Combine(Environment.SystemDirectory, "cmd.exe")
-            : env.GetValueOrDefault("SHELL") ?? "/bin/sh");
+        string? shell = env.GetValueOrDefault(windows ? "ComSpec" : "SHELL");
+        string file = options.FileName ?? (!string.IsNullOrEmpty(shell) ? shell
+            : windows ? Path.Combine(Environment.SystemDirectory, "cmd.exe") : "/bin/sh");
         ArgumentException.ThrowIfNullOrEmpty(file);
         ValidateString(file);
-        string cwd = Path.GetFullPath(options.WorkingDirectory ?? Environment.CurrentDirectory);
+        string cwd = options.WorkingDirectory ?? Environment.CurrentDirectory;
+        ValidateString(cwd);
+        cwd = Path.GetFullPath(cwd);
         var arguments = (string[])options.Arguments.Clone();
         foreach (string arg in arguments)
             ValidateString(arg);
@@ -112,7 +122,7 @@ public sealed class LocalPty : ITerminalTransport
     {
         ArgumentNullException.ThrowIfNull(value);
         if (value.Contains('\0'))
-            throw new ArgumentException("Process arguments and environment cannot contain NUL.");
+            throw new ArgumentException("Process launch strings cannot contain NUL.");
     }
 
     private static void ValidateSize(int cols, int rows, int cellWidth, int cellHeight)

@@ -8,6 +8,26 @@ namespace Fuju.Terminal.Tests;
 public sealed class LocalPtyTests
 {
     [TestMethod]
+    public void InvalidLaunchOptionsAreRejectedBeforeStartingTheChild()
+    {
+        Assert.Throws<ArgumentNullException>(() => LocalPty.Start(new() { Arguments = null! }));
+        Assert.Throws<ArgumentNullException>(() => LocalPty.Start(new() { Environment = null! }));
+        Assert.Throws<ArgumentException>(() => LocalPty.Start(new() { WorkingDirectory = ".\0ignored" }));
+    }
+
+    [TestMethod]
+    public async Task EmptyShellVariableUsesTheSystemShell()
+    {
+        bool windows = OperatingSystem.IsWindows();
+        await using var terminal = LocalPty.Start(new()
+        {
+            Environment = { [windows ? "ComSpec" : "SHELL"] = "" },
+            Arguments = windows ? ["/d", "/c", "exit 31"] : ["-c", "exit 31"]
+        });
+        Assert.AreEqual(31, await terminal.ExitCode.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [TestMethod]
     public async Task UnixShutdownLetsTheShellFlushBeforeForcedTermination()
     {
         if (OperatingSystem.IsWindows())
@@ -71,9 +91,12 @@ public sealed class LocalPtyTests
         using var cancel = new CancellationTokenSource();
         if (!windows)
         {
+            var read = terminal.ReadAsync(new byte[1], cancel.Token).AsTask();
             var write = terminal.WriteAsync(new byte[1024 * 1024], cancel.Token).AsTask();
+            Assert.IsFalse(read.IsCompleted);
             Assert.IsFalse(write.IsCompleted);
             cancel.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => read.WaitAsync(token));
             await Assert.ThrowsAsync<OperationCanceledException>(() => write.WaitAsync(token));
         }
         else
@@ -94,13 +117,34 @@ public sealed class LocalPtyTests
     }
 
     [TestMethod]
+    public async Task UnixChildExitUnblocksWritesWhileADescendantHoldsTheTerminal()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var terminal = LocalPty.Start(new()
+        {
+            FileName = "/bin/sh",
+            Arguments = ["-c", "stty raw -echo; trap '' HUP; sleep 5 & printf ready; wait"]
+        });
+        await new Output(terminal, timeout.Token).UntilAsync("ready");
+        var write = terminal.WriteAsync(new byte[1024 * 1024], timeout.Token).AsTask();
+        Assert.IsFalse(write.IsCompleted);
+        using var child = System.Diagnostics.Process.GetProcessById(terminal.ProcessId);
+        child.Kill();
+        await terminal.ExitCode.WaitAsync(timeout.Token);
+        await Assert.ThrowsAsync<IOException>(() => write.WaitAsync(TimeSpan.FromSeconds(2)));
+    }
+
+    [TestMethod]
     public async Task ExecFailureIsDistinctFromExit127()
     {
         bool windows = OperatingSystem.IsWindows();
-        Assert.Throws<Win32Exception>(() => LocalPty.Start(new()
+        var error = Assert.Throws<Win32Exception>(() => LocalPty.Start(new()
         {
             FileName = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))
         }));
+        Assert.AreEqual(2, error.NativeErrorCode);
         await using var terminal = LocalPty.Start(new()
         {
             FileName = windows ? "cmd.exe" : "/bin/sh",

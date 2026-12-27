@@ -42,6 +42,16 @@ public sealed class ShellIntegrationTests
             Assert.IsFalse(string.IsNullOrEmpty(integration.Token), shell);
             foreach (string argument in arguments)
                 Assert.IsFalse(argument.Contains(integration.Token, StringComparison.Ordinal), shell);
+            if (shell is "pwsh" or "pwsh.exe")
+            {
+                string command = arguments[^1];
+                StringAssert.Contains(command, "[Convert]::FromBase64String('");
+                string[] parts = command.Split('\'');
+                Assert.AreEqual(3, parts.Length);
+                string path = Encoding.UTF8.GetString(Convert.FromBase64String(parts[1]));
+                Assert.IsFalse(command.Contains(path, StringComparison.Ordinal));
+                StringAssert.Contains(File.ReadAllText(path), integration.Token);
+            }
         }
     }
 
@@ -61,8 +71,7 @@ public sealed class ShellIntegrationTests
             .Split(' ', StringSplitOptions.RemoveEmptyEntries)];
         foreach (string shell in new[] { "bash", "zsh", "fish", "pwsh", "nu" })
         {
-            string? path = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':')
-                .Select(dir => Path.Combine(dir, shell)).FirstOrDefault(File.Exists);
+            string? path = FindShell(shell);
             if (path == null)
             {
                 Assert.DoesNotContain(shell, required, $"{shell} is required but not installed.");
@@ -77,6 +86,50 @@ public sealed class ShellIntegrationTests
             {
                 throw new TimeoutException($"Timed out testing {shell} integration.", e);
             }
+        }
+    }
+
+    private static string? FindShell(string shell) =>
+        (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':')
+            .Select(dir => Path.Combine(dir, shell)).FirstOrDefault(File.Exists);
+
+    [TestMethod]
+    [DataRow("bash")]
+    [DataRow("zsh")]
+    public async Task ExportedPromptsReportBoundariesWithoutLeakingTokens(string shell)
+    {
+        if (OperatingSystem.IsWindows() || FindShell(shell) is not { } path)
+            return;
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            if (shell == "bash")
+                File.WriteAllText(Path.Combine(root.FullName, ".bashrc"),
+                    "unset PS1 PS0\nexport PS1 PS0\nPROMPT_COMMAND='export PS1'\nset -u\n");
+            else
+                File.WriteAllText(Path.Combine(root.FullName, ".zshrc"),
+                    "unsetopt zle\nexport PS1='user-prompt>'\n");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await using var terminal = LocalPty.Start(new()
+            {
+                FileName = path,
+                Environment = { ["HOME"] = root.FullName, ["ZDOTDIR"] = root.FullName, ["skip_global_compinit"] = "1" }
+            });
+            string? aid = ((ITerminalTransport)terminal).ShellIntegrationToken;
+            Assert.IsFalse(string.IsNullOrEmpty(aid));
+            var output = new LocalPtyTests.Output(terminal, timeout.Token);
+            await output.UntilAsync($"\u001b]133;B;aid={aid}");
+            if (shell == "zsh")
+                StringAssert.Contains(output.Text, "user-prompt>");
+            await terminal.WriteAsync("env | grep -E '^PS[01]=' || echo clean\r"u8.ToArray(), timeout.Token);
+            await output.UntilAsync($"\u001b]133;D;0;aid={aid}");
+            Assert.IsFalse(output.Text.Contains("unbound variable", StringComparison.Ordinal));
+            Assert.IsFalse(output.Text.Contains("PS1=", StringComparison.Ordinal));
+            Assert.IsFalse(output.Text.Contains("PS0=", StringComparison.Ordinal));
+        }
+        finally
+        {
+            root.Delete(true);
         }
     }
 
@@ -117,6 +170,9 @@ public sealed class ShellIntegrationTests
         var root = Directory.CreateTempSubdirectory();
         try
         {
+            if (shell == "zsh")
+                File.WriteAllText(Path.Combine(root.FullName, ".zshenv"),
+                    "export CONFIG_LOADED=yes\nsetopt nounset warn_create_global ksh_arrays sh_word_split glob_subst err_return\n");
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             var token = timeout.Token;
             await using var session = TerminalSession.StartLocal(new()
@@ -126,7 +182,7 @@ public sealed class ShellIntegrationTests
                 Environment =
                 {
                     ["HOME"] = root.FullName,
-                    ["ZDOTDIR"] = null,
+                    ["ZDOTDIR"] = "",
                     // Ubuntu's system zshrc can prompt about completion directory permissions.
                     ["skip_global_compinit"] = "1",
                     ["XDG_CONFIG_HOME"] = root.FullName,
@@ -164,12 +220,12 @@ public sealed class ShellIntegrationTests
             if (shell == "zsh")
             {
                 // vared starts the line editor inside a running command.
-                await session.SendTextAsync("vared -c answer; echo got-$answer; (exit 7)\r", token);
+                await session.SendTextAsync("vared -c answer; echo loaded-$CONFIG_LOADED-got-$answer; (exit 7)\r", token);
                 await session.SendTextAsync("yes\r", token);
                 long after = await session.WaitForPromptAsync(next, token);
                 Assert.AreEqual(next + 1, after);
                 last = session.Commands[^1];
-                StringAssert.Contains(last.Output, "got-yes");
+                StringAssert.Contains(last.Output, "loaded-yes-got-yes");
                 Assert.AreEqual(7, last.ExitCode);
             }
         }
@@ -263,7 +319,15 @@ public sealed class ShellIntegrationTests
             if (shell == "bash")
                 await output.UntilAsync("user-status-1");
             if (shell == "pwsh")
+            {
                 await output.UntilAsync("status-False");
+                await terminal.WriteAsync("sh -c 'exit 23'\r"u8.ToArray(), token);
+                await output.UntilAsync($"\u001b]133;D;23;aid={aidToken}");
+                int next = output.Text.Length;
+                await terminal.WriteAsync("Write-Error 'cmdlet failed'\r"u8.ToArray(), token);
+                await output.UntilAsync($"\u001b]133;D;1;aid={aidToken}", next);
+                await output.UntilAsync("status-False", next);
+            }
 
             int start = 0;
             foreach (string phase in new[] { "A", "B", "C", "D" })

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
+using System.Text;
 
 namespace Fuju.Terminal;
 
@@ -50,14 +51,17 @@ internal sealed class ShellIntegration : IDisposable
                         return ["-i", "-C", "source " + FishQuote(Write("integration.fish", WithToken(Fish)))];
                     case "pwsh":
                         // A script block, unlike a script file, runs under any execution policy.
-                        string script = "'" + Write("integration.ps1", WithToken(PowerShell)).Replace("'", "''") + "'";
+                        string script = Write("integration.ps1", WithToken(PowerShell));
+                        string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(script));
                         return [.. args, "-NoExit", "-Command",
-                            ". ([ScriptBlock]::Create([IO.File]::ReadAllText(" + script + ")))"];
+                            ". ([ScriptBlock]::Create([IO.File]::ReadAllText(" +
+                            "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded + "')))))"];
                     case "nu":
                         string path = Write("integration.nu", WithToken(Nu));
-                        if (path.Contains("'#", StringComparison.Ordinal))
-                            throw new IOException("The temporary directory cannot be quoted for nu.");
-                        return [.. args, "--execute", "source r#'" + path + "'#"];
+                        string fence = "#";
+                        while (path.Contains("'" + fence, StringComparison.Ordinal))
+                            fence += "#";
+                        return [.. args, "--execute", "source r" + fence + "'" + path + "'" + fence];
                 }
             }
             catch (Exception e) when (mode == ShellIntegrationMode.Auto && e is IOException or UnauthorizedAccessException)
@@ -97,16 +101,15 @@ internal sealed class ShellIntegration : IDisposable
         if (_directory == null)
             return;
         try { _directory.Delete(true); }
-        catch (DirectoryNotFoundException) { }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
         _directory = null;
     }
 
     // Percent-encode bytes, not Unicode code points, into __term_reply. Keeps control
     // characters, semicolons and percent signs out of the OSC framing.
-    private const string ReportDirectory = """
-        __term_url() {
+    private const string EncodeUrl = """
             local LC_ALL=C p="$1" c i
-            __term_reply=''
             for ((i=0; i<${#p}; i++)); do
                 c=${p:$i:1}
                 case "$c" in
@@ -114,16 +117,25 @@ internal sealed class ShellIntegration : IDisposable
                     *) printf -v c '%%%02X' "'$c"; __term_reply+="$c" ;;
                 esac
             done
-        }
-        __term_cwd() {
+            """;
+
+    private const string ReportDirectory = """
             __term_url "$PWD"
             printf '\033]7;file://%s\007' "$__term_reply"
-        }
-        """;
+            """;
 
-    private const string Bash = """
+    private const string Bash = $$"""
+        if [[ -r /etc/bash.bashrc ]]; then source /etc/bash.bashrc; fi
         if [[ -r ~/.bashrc ]]; then source ~/.bashrc; fi
-        """ + "\n" + ReportDirectory + "\n" + """
+        export -n PS0 2>/dev/null || true
+        export -n PS1 2>/dev/null || true
+        __term_url() {
+            __term_reply=''
+            {{EncodeUrl}}
+        }
+        __term_cwd() {
+            {{ReportDirectory}}
+        }
         __term_before_prompt() {
             local result=$?
             if [[ ${__term_running-} ]]; then
@@ -135,8 +147,9 @@ internal sealed class ShellIntegration : IDisposable
         __term_prompt() {
             __term_cwd
             printf '\033]133;A;aid=__TERM_TOKEN__\007'
+            export -n PS1 2>/dev/null || true
             local end='\[\e]133;B;aid=__TERM_TOKEN__\a\]'
-            [[ $PS1 == *"$end" ]] || PS1+="$end"
+            [[ ${PS1-} == *"$end" ]] || PS1+="$end"
         }
         __term_arm=''
         if (( BASH_VERSINFO[0] > 4 || BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4 )) && shopt -q promptvars; then
@@ -145,7 +158,7 @@ internal sealed class ShellIntegration : IDisposable
             PS0+='\e]133;C;aid=__TERM_TOKEN__\a${__term_arm:0:$((__term_running=1,0))}'
         elif [[ -z $(trap -p DEBUG) ]]; then
             __term_debug() {
-                if [[ ${__term_ready-} && $BASH_COMMAND != __term_before_prompt ]]; then
+                if [[ ${__term_ready-} && ${BASH_COMMAND-} != __term_before_prompt ]]; then
                     unset __term_ready
                     __term_running=1
                     printf '\033]133;C;aid=__TERM_TOKEN__\007'
@@ -155,7 +168,7 @@ internal sealed class ShellIntegration : IDisposable
             __term_arm=$'\n__term_ready=1'
         fi
         if (( BASH_VERSINFO[0] > 5 || BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1 )); then
-            PROMPT_COMMAND=(__term_before_prompt "${PROMPT_COMMAND[@]}" __term_prompt)
+            PROMPT_COMMAND=(__term_before_prompt ${PROMPT_COMMAND[@]+"${PROMPT_COMMAND[@]}"} __term_prompt)
             if [[ $__term_arm ]]; then PROMPT_COMMAND+=(__term_ready=1); fi
         else
             PROMPT_COMMAND=$'__term_before_prompt\n'"${PROMPT_COMMAND-}"$'\n__term_prompt'"$__term_arm"
@@ -165,14 +178,26 @@ internal sealed class ShellIntegration : IDisposable
 
     // Restore ZDOTDIR before the real .zshenv and leave startup to zsh.
     // In particular the system zshrc must see the user's configuration.
-    private const string Zsh = """
-        if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then source "${ZDOTDIR-$HOME}/.zshenv"; fi
+    private const string Zsh = $$"""
+        if [[ -r ${ZDOTDIR:-$HOME}/.zshenv ]]; then source "${ZDOTDIR:-$HOME}/.zshenv"; fi
         [[ -o interactive && -o rcs ]] || return
-        """ + "\n" + ReportDirectory + "\n" + """
+        __term_url() {
+            emulate -L zsh
+            typeset -g __term_reply=''
+            {{EncodeUrl}}
+        }
+        __term_cwd() {
+            emulate -L zsh
+            {{ReportDirectory}}
+        }
         # Continuation lines, vared and select also start the line editor.
-        __term_line_init() { [[ $CONTEXT == start ]] && printf '\033]133;B;aid=__TERM_TOKEN__\007'; return 0; }
+        __term_line_init() {
+            emulate -L zsh
+            if [[ ${CONTEXT-} == start ]]; then printf '\033]133;B;aid=__TERM_TOKEN__\007'; fi
+        }
         __term_precmd() {
             local result=$?
+            emulate -L zsh
             if [[ ${__term_running-} ]]; then printf '\033]133;D;%d;aid=__TERM_TOKEN__\007' "$result"; fi
             unset __term_running
             __term_cwd
@@ -186,15 +211,19 @@ internal sealed class ShellIntegration : IDisposable
                     return
                 fi
             fi
+            typeset -g +x PS1 2>/dev/null || true
             local end=$'%{\033]133;B;aid=__TERM_TOKEN__\007%}'
-            [[ $PS1 == *"$end" ]] || PS1+="$end"
+            [[ ${PS1-} == *"$end" ]] || PS1+="$end"
         }
         __term_preexec() {
+            emulate -L zsh
             typeset -g __term_running=1
             __term_url "$1"
             printf '\033]133;C;cmdline_url=%s;aid=__TERM_TOKEN__\007' "$__term_reply"
         }
         __term_install() {
+            emulate -L zsh
+            typeset -ga precmd_functions preexec_functions
             precmd_functions+=(__term_precmd)
             preexec_functions+=(__term_preexec)
         }
@@ -231,6 +260,7 @@ internal sealed class ShellIntegration : IDisposable
             function global:PSConsoleHostReadLine {
                 $line = & $global:__termRead
                 if (![string]::IsNullOrWhiteSpace($line)) {
+                    $global:__termPreviousError = if ($Error.Count) { $Error[0] }
                     $global:__termRunning = $true
                     $url = [Uri]::EscapeDataString($line)
                     [Console]::Write("`e]133;C;cmdline_url=$url;aid=__TERM_TOKEN__`a")
@@ -242,7 +272,10 @@ internal sealed class ShellIntegration : IDisposable
             $ok = $?
             if ($global:__termRunning) {
                 $last = $ExecutionContext.SessionState.PSVariable.GetValue('global:LASTEXITCODE', 0)
-                $code = if ($ok) { 0 } elseif ($last) { $last } else { 1 }
+                # Cmdlet failures leave LASTEXITCODE unchanged.
+                $newError = $Error.Count -and ![object]::ReferenceEquals($Error[0], $global:__termPreviousError)
+                $code = if ($ok) { 0 } elseif ($newError -or !$last) { 1 } else { $last }
+                $global:__termPreviousError = $null
                 [Console]::Write("`e]133;D;$code;aid=__TERM_TOKEN__`a")
                 $global:__termRunning = $false
             }
@@ -263,17 +296,22 @@ internal sealed class ShellIntegration : IDisposable
         $env.config.shell_integration.osc7 = true
         $env.config.shell_integration.osc133 = false
         $env.__term_running = false
-        $env.config.hooks.pre_prompt = ($env.config.hooks.pre_prompt? | default [] | append {||
+        def __term_hooks [h] {
+            let t = ($h | describe)
+            if $h == null { [] } else if ($t starts-with 'list') or ($t starts-with 'table') { $h } else { [$h] }
+        }
+        $env.config.hooks.pre_prompt = (__term_hooks $env.config.hooks.pre_prompt? | append {||
             if $env.__term_running { print -n $"\e]133;D;($env.LAST_EXIT_CODE);aid=__TERM_TOKEN__\u{7}" }
             $env.__term_running = false
             print -n "\e]133;A;aid=__TERM_TOKEN__\u{7}"
         })
-        $env.config.hooks.pre_execution = ($env.config.hooks.pre_execution? | default [] | append {||
+        $env.config.hooks.pre_execution = (__term_hooks $env.config.hooks.pre_execution? | append {||
             let line = commandline
             if ($line | str trim | is-empty) { return }
             $env.__term_running = true
             print -n $"\e]133;C;cmdline_url=($line | url encode --all);aid=__TERM_TOKEN__\u{7}"
         })
+        hide __term_hooks
         def --env __term_indicator [name: string, fallback: string] {
             let original = if $name in $env { $env | get $name } else { $fallback }
             load-env { $name: {||

@@ -101,6 +101,12 @@ internal sealed class UnixPty : PtyBackend
                 EngineNative.PtyReap(ProcessId);
                 Exit.SetResult(result);
             }
+            if (_writer != null)
+            {
+                _writer.TrySetResult();
+                _writer = null;
+                EngineNative.PtyWake(_wakeWrite);
+            }
         }
     }
 
@@ -122,6 +128,7 @@ internal sealed class UnixPty : PtyBackend
                     _pollError = new Win32Exception(ready);
                     _reader?.TrySetException(_pollError);
                     _writer?.TrySetException(_pollError);
+                    _reader = _writer = null;
                     return;
                 }
                 if ((ready & (int)PtyReady.Read) != 0)
@@ -140,18 +147,39 @@ internal sealed class UnixPty : PtyBackend
         }
     }
 
-    private Task ReadyAsync(ref TaskCompletionSource? waiter, CancellationToken token)
+    private async Task ReadyAsync(PtyReady direction, CancellationToken token)
     {
+        TaskCompletionSource pending;
         lock (_sync)
         {
             if (_pollError != null)
                 throw _pollError;
-            if (waiter == null)
+            if (direction == PtyReady.Write && ExitCode.IsCompleted)
+                return;
+            ref var waiter = ref (direction == PtyReady.Read ? ref _reader : ref _writer);
+            pending = waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            EngineNative.PtyWake(_wakeWrite);
+        }
+
+        // Complete the waiter itself so cancellation and poll errors cannot both win.
+        using var registration = token.UnsafeRegister(static (state, cancellation) =>
+            ((TaskCompletionSource)state!).TrySetCanceled(cancellation), pending);
+        try
+        {
+            await pending.Task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            lock (_sync)
             {
-                waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                EngineNative.PtyWake(_wakeWrite);
+                ref var waiter = ref (direction == PtyReady.Read ? ref _reader : ref _writer);
+                if (waiter == pending)
+                {
+                    waiter = null;
+                    EngineNative.PtyWake(_wakeWrite);
+                }
             }
-            return waiter.Task.WaitAsync(token);
+            throw;
         }
     }
 
@@ -171,7 +199,7 @@ internal sealed class UnixPty : PtyBackend
                 return count;
             if (result == PtyTransfer.Error)
                 throw new IOException("PTY read failed.", new Win32Exception(count));
-            await ReadyAsync(ref _reader, token).ConfigureAwait(false);
+            await ReadyAsync(PtyReady.Read, token).ConfigureAwait(false);
         }
     }
 
@@ -192,7 +220,7 @@ internal sealed class UnixPty : PtyBackend
             if (result == PtyTransfer.Complete && count > 0)
                 buffer = buffer[count..];
             else if (result == PtyTransfer.Retry)
-                await ReadyAsync(ref _writer, token).ConfigureAwait(false);
+                await ReadyAsync(PtyReady.Write, token).ConfigureAwait(false);
             else
                 throw new IOException("PTY write failed.", count == 0 ? null : new Win32Exception(count));
         }

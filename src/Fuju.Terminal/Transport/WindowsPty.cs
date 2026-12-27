@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 namespace Fuju.Terminal;
 
 [SupportedOSPlatform("windows")]
-internal sealed class WindowsPty : PtyBackend
+internal sealed partial class WindowsPty : PtyBackend
 {
     private readonly NamedPipeServerStream _input, _output;
     private readonly Lock _sync = new();
@@ -51,10 +51,13 @@ internal sealed class WindowsPty : PtyBackend
             {
                 _input.Dispose();
                 _output?.Dispose();
+                if (_process != 0)
+                {
+                    Kernel.TerminateProcess(_process, 1);
+                    Kernel.CloseHandle(_process);
+                }
                 if (_console != 0)
                     Kernel.CloseConsole(_console);
-                if (_process != 0)
-                    Kernel.CloseHandle(_process);
                 throw;
             }
         }
@@ -108,19 +111,19 @@ internal sealed class WindowsPty : PtyBackend
         variables.Append('\0');
 
         nuint bytes = 0;
-        Kernel.InitializeList(null, 1, 0, &bytes);
+        Kernel.InitializeProcThreadAttributeList(null, 1, 0, &bytes);
         if (bytes == 0)
-            throw new Win32Exception(Marshal.GetLastSystemError());
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
         void* list = NativeMemory.Alloc(bytes);
         bool initialized = false;
         try
         {
-            if (Kernel.InitializeList(list, 1, 0, &bytes) == 0)
-                throw new Win32Exception(Marshal.GetLastSystemError());
+            if (Kernel.InitializeProcThreadAttributeList(list, 1, 0, &bytes) == 0)
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
             initialized = true;
             const int pseudoConsoleAttribute = 0x20016;
-            if (Kernel.UpdateAttribute(list, 0, pseudoConsoleAttribute, _console, (nuint)sizeof(nint), null, null) == 0)
-                throw new Win32Exception(Marshal.GetLastSystemError());
+            if (Kernel.UpdateProcThreadAttribute(list, 0, pseudoConsoleAttribute, _console, (nuint)sizeof(nint), null, null) == 0)
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
 
             // Explicit null handles keep the child on ConPTY even when the host's streams are redirected.
             const uint startfUseStdHandles = 0x100;
@@ -129,16 +132,16 @@ internal sealed class WindowsPty : PtyBackend
             const uint extendedStartupInfo = 0x80000, unicodeEnvironment = 0x400;
             fixed (char* cmd = (command.ToString() + "\0").ToCharArray(), block = variables.ToString(), dir = cwd)
             {
-                if (Kernel.CreateProcess(null, cmd, null, null, 0, extendedStartupInfo | unicodeEnvironment,
+                if (Kernel.CreateProcessW(null, cmd, null, null, 0, extendedStartupInfo | unicodeEnvironment,
                     block, dir, &startup, &process) == 0)
-                    throw new Win32Exception(Marshal.GetLastSystemError());
+                    throw new Win32Exception(Marshal.GetLastPInvokeError());
             }
             return process;
         }
         finally
         {
             if (initialized)
-                Kernel.DeleteList(list);
+                Kernel.DeleteProcThreadAttributeList(list);
             NativeMemory.Free(list);
         }
     }
@@ -169,8 +172,8 @@ internal sealed class WindowsPty : PtyBackend
     private unsafe void WaitForExit()
     {
         int code;
-        if (Kernel.Wait(_process, uint.MaxValue) != 0 || Kernel.GetExitCode(_process, &code) == 0)
-            Exit.TrySetException(new Win32Exception(Marshal.GetLastSystemError()));
+        if (Kernel.WaitForSingleObject(_process, uint.MaxValue) != 0 || Kernel.GetExitCodeProcess(_process, &code) == 0)
+            Exit.TrySetException(new Win32Exception(Marshal.GetLastPInvokeError()));
         else
             Exit.TrySetResult(code);
 
@@ -206,13 +209,10 @@ internal sealed class WindowsPty : PtyBackend
     {
         _input.Dispose();
         _output.Dispose();
-        unsafe
-        {
-            if (!ExitCode.IsCompleted)
-                Kernel.Terminate(_process, 1);
-        }
+        if (!ExitCode.IsCompleted)
+            Kernel.TerminateProcess(_process, 1);
         await _wait.ConfigureAwait(false);
-        unsafe { Kernel.CloseHandle(_process); }
+        Kernel.CloseHandle(_process);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -234,9 +234,10 @@ internal sealed class WindowsPty : PtyBackend
         internal int Id, ThreadId;
     }
 
-    private static unsafe class Kernel
+    private static unsafe partial class Kernel
     {
-        private static readonly nint Library = NativeLibrary.Load("kernel32.dll");
+        private static readonly nint Library = NativeLibrary.Load("kernel32.dll",
+            typeof(WindowsPty).Assembly, DllImportSearchPath.System32);
 
         private static nint Get(string name) => NativeLibrary.TryGetExport(Library, name, out nint p) ? p : 0;
 
@@ -246,21 +247,32 @@ internal sealed class WindowsPty : PtyBackend
             (delegate* unmanaged[Stdcall]<nint, uint, int>)Get("ResizePseudoConsole");
         internal static readonly delegate* unmanaged[Stdcall]<nint, void> CloseConsole =
             (delegate* unmanaged[Stdcall]<nint, void>)Get("ClosePseudoConsole");
-        internal static readonly delegate* unmanaged[Stdcall]<void*, int, int, nuint*, int> InitializeList =
-            (delegate* unmanaged[Stdcall]<void*, int, int, nuint*, int>)Get("InitializeProcThreadAttributeList");
-        internal static readonly delegate* unmanaged[Stdcall]<void*, int, nuint, nint, nuint, void*, void*, int> UpdateAttribute =
-            (delegate* unmanaged[Stdcall]<void*, int, nuint, nint, nuint, void*, void*, int>)Get("UpdateProcThreadAttribute");
-        internal static readonly delegate* unmanaged[Stdcall]<void*, void> DeleteList =
-            (delegate* unmanaged[Stdcall]<void*, void>)Get("DeleteProcThreadAttributeList");
-        internal static readonly delegate* unmanaged[Stdcall]<char*, char*, void*, void*, int, uint, char*, char*, StartupInfoEx*, ProcessInfo*, int> CreateProcess =
-            (delegate* unmanaged[Stdcall]<char*, char*, void*, void*, int, uint, char*, char*, StartupInfoEx*, ProcessInfo*, int>)Get("CreateProcessW");
-        internal static readonly delegate* unmanaged[Stdcall]<nint, uint, uint> Wait =
-            (delegate* unmanaged[Stdcall]<nint, uint, uint>)Get("WaitForSingleObject");
-        internal static readonly delegate* unmanaged[Stdcall]<nint, int*, int> GetExitCode =
-            (delegate* unmanaged[Stdcall]<nint, int*, int>)Get("GetExitCodeProcess");
-        internal static readonly delegate* unmanaged[Stdcall]<nint, int, int> Terminate =
-            (delegate* unmanaged[Stdcall]<nint, int, int>)Get("TerminateProcess");
-        internal static readonly delegate* unmanaged[Stdcall]<nint, int> CloseHandle =
-            (delegate* unmanaged[Stdcall]<nint, int>)Get("CloseHandle");
+
+        [LibraryImport("kernel32", SetLastError = true)]
+        internal static partial int InitializeProcThreadAttributeList(void* list, uint count, uint flags, nuint* size);
+
+        [LibraryImport("kernel32", SetLastError = true)]
+        internal static partial int UpdateProcThreadAttribute(void* list, uint flags, nuint attribute, nint value,
+            nuint size, void* previousValue, nuint* returnSize);
+
+        [LibraryImport("kernel32")]
+        internal static partial void DeleteProcThreadAttributeList(void* list);
+
+        [LibraryImport("kernel32", SetLastError = true)]
+        internal static partial int CreateProcessW(char* application, char* command, void* processAttributes,
+            void* threadAttributes, int inheritHandles, uint flags, char* environment, char* directory,
+            StartupInfoEx* startup, ProcessInfo* process);
+
+        [LibraryImport("kernel32", SetLastError = true)]
+        internal static partial uint WaitForSingleObject(nint handle, uint milliseconds);
+
+        [LibraryImport("kernel32", SetLastError = true)]
+        internal static partial int GetExitCodeProcess(nint process, int* code);
+
+        [LibraryImport("kernel32", SetLastError = true)]
+        internal static partial int TerminateProcess(nint process, uint code);
+
+        [LibraryImport("kernel32", SetLastError = true)]
+        internal static partial int CloseHandle(nint handle);
     }
 }

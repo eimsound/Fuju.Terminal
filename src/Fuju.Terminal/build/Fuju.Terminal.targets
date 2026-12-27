@@ -4,5 +4,9 @@
   </PropertyGroup>
   <ItemGroup>
     <FujuNativeArchive Include="fuju_terminal" Root="$(FujuTerminalNativeDir)" WindowsExportPrefixes="fuju_vt_" />
+    <DirectPInvoke Include="kernel32" Exclude="@(DirectPInvoke)"
+                   Condition="$(RuntimeIdentifier.StartsWith('win-')) or
+                              ('$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('Windows')) and
+                               '$(TargetPlatformIdentifier)' != 'android' and '$(TargetPlatformIdentifier)' != 'ios')" />
   </ItemGroup>
 </Project>
