@@ -65,18 +65,12 @@ public sealed class ShellIntegrationTests
             return;
         }
 
-        // Every installed shell is checked. CI names the shells it installs,
-        // so one that goes missing there fails instead of passing unnoticed.
-        string[] required = ["bash", .. (Environment.GetEnvironmentVariable("FUJU_TERMINAL_TEST_SHELLS") ?? "")
-            .Split(' ', StringSplitOptions.RemoveEmptyEntries)];
+        // Every installed shell is checked.
         foreach (string shell in new[] { "bash", "zsh", "fish", "pwsh", "nu" })
         {
             string? path = FindShell(shell);
             if (path == null)
-            {
-                Assert.DoesNotContain(shell, required, $"{shell} is required but not installed.");
                 continue;
-            }
             try
             {
                 await CheckShellAsync(path, shell);
@@ -89,16 +83,30 @@ public sealed class ShellIntegrationTests
         }
     }
 
-    private static string? FindShell(string shell) =>
-        (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':')
+    // The shell's path, or null where it is not installed and need not be. Bash is everywhere but on Windows, and
+    // CI names the shells it installs, so one that goes missing there fails instead of passing unnoticed.
+    private static string? FindShell(string shell)
+    {
+        string? path = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':')
             .Select(dir => Path.Combine(dir, shell)).FirstOrDefault(File.Exists);
+        if (path == null)
+        {
+            string[] required = ["bash", .. (Environment.GetEnvironmentVariable("FUJU_TERMINAL_TEST_SHELLS") ?? "")
+                .Split(' ', StringSplitOptions.RemoveEmptyEntries)];
+            Assert.DoesNotContain(shell, required, $"{shell} is required but not installed.");
+        }
 
+        return path;
+    }
+
+#if !WINDOWS
     [TestMethod]
     [DataRow("bash")]
     [DataRow("zsh")]
     public async Task ExportedPromptsReportBoundariesWithoutLeakingTokens(string shell)
     {
-        if (OperatingSystem.IsWindows() || FindShell(shell) is not { } path)
+        // A machine need not have zsh.
+        if (FindShell(shell) is not { } path)
             return;
         var root = Directory.CreateTempSubdirectory();
         try
@@ -133,12 +141,10 @@ public sealed class ShellIntegrationTests
         }
     }
 
+    // Windows has no Bash integration.
     [TestMethod]
     public async Task BashReportsCommandsWithoutPromptExpansion()
     {
-        // Windows has no Bash integration.
-        if (OperatingSystem.IsWindows())
-            return;
         var root = Directory.CreateTempSubdirectory();
         try
         {
@@ -164,6 +170,7 @@ public sealed class ShellIntegrationTests
             root.Delete(true);
         }
     }
+#endif
 
     private static async Task CheckForgedMarkersAsync(string file, string shell)
     {

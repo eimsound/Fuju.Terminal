@@ -6,6 +6,8 @@
     <PublishAot>true</PublishAot>
     <TerminalTestRid>$(RuntimeIdentifier)</TerminalTestRid>
     <TerminalTestRid Condition="'$(TerminalTestRid)' == ''">$(NETCoreSdkPortableRuntimeIdentifier)</TerminalTestRid>
+    <!-- A test of what Windows does not have (#if !WINDOWS) is left out of its build: it would pass there without checking anything. -->
+    <DefineConstants Condition="$(TerminalTestRid.StartsWith('win'))">$(DefineConstants);WINDOWS</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>

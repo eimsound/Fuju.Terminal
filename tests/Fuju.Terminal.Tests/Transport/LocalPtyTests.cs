@@ -27,11 +27,10 @@ public sealed class LocalPtyTests
         Assert.AreEqual(31, await terminal.ExitCode.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
+#if !WINDOWS
     [TestMethod]
     public async Task UnixShutdownLetsTheShellFlushBeforeForcedTermination()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await using var terminal = LocalPty.Start(new()
         {
@@ -42,6 +41,7 @@ public sealed class LocalPtyTests
         await terminal.DisposeAsync().AsTask().WaitAsync(timeout.Token);
         Assert.AreEqual(42, await terminal.ExitCode);
     }
+#endif
 
     [TestMethod]
     public async Task TerminalResizesAndDrainsOutputThroughExit()
@@ -116,11 +116,10 @@ public sealed class LocalPtyTests
         await Assert.ThrowsAsync<ObjectDisposedException>(() => terminal.ReadAsync(new byte[1]).AsTask());
     }
 
+#if !WINDOWS
     [TestMethod]
     public async Task UnixChildExitUnblocksWritesWhileADescendantHoldsTheTerminal()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await using var terminal = LocalPty.Start(new()
         {
@@ -135,6 +134,7 @@ public sealed class LocalPtyTests
         await terminal.ExitCode.WaitAsync(timeout.Token);
         await Assert.ThrowsAsync<IOException>(() => write.WaitAsync(TimeSpan.FromSeconds(2)));
     }
+#endif
 
     [TestMethod]
     public async Task ExecFailureIsDistinctFromExit127()
