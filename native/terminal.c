@@ -655,8 +655,11 @@ API int fuju_vt_text(Engine *e, int area, uint16_t x, int32_t y, uint16_t x2, in
 
 API int fuju_vt_key(Engine *e, GhosttyKey key, GhosttyKeyAction action, GhosttyMods mods,
                     GhosttyMods consumed, uint32_t unshifted,
-                    int composing, const uint8_t *text, size_t size, uint8_t *buf, size_t cap, size_t *len) {
+                    int composing, int option_as_alt, const uint8_t *text, size_t size,
+                    uint8_t *buf, size_t cap, size_t *len) {
     TRY(ghostty_key_encoder_set_from_terminal(e->keyboard, e->term));
+    GhosttyOptionAsAlt option = option_as_alt ? GHOSTTY_OPTION_AS_ALT_TRUE : GHOSTTY_OPTION_AS_ALT_FALSE;
+    TRY(ghostty_key_encoder_set(e->keyboard, GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT, &option));
     TRY(ghostty_key_event_set_key(e->key, key));
     TRY(ghostty_key_event_set_action(e->key, action));
     TRY(ghostty_key_event_set_mods(e->key, mods));

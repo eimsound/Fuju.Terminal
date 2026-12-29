@@ -94,7 +94,8 @@ public sealed partial class TerminalNode : ITextInputTarget
         _pendingKey = null;
         if (key is { } pending && (pending.Modifiers & KeyModifiers.Alt) != 0 &&
             _ime == CompositionState.None && CanWrite)
-            SendKey(pending, char.ConvertFromUtf32(pending.Key.CodePoint));
+            // No text was committed, so Option acts as Alt here, as it does on other platforms.
+            SendKey(pending, char.ConvertFromUtf32(pending.Key.CodePoint), optionAsAlt: true);
     }
 
     private void KeyDown(KeyEventArgs args)
@@ -197,7 +198,7 @@ public sealed partial class TerminalNode : ITextInputTarget
         ResetBlink();
     }
 
-    private void SendKey(KeyEvent key, string text, KeyModifiers consumed = default)
+    private void SendKey(KeyEvent key, string text, KeyModifiers consumed = default, bool optionAsAlt = false)
     {
         if (!IsModifier(key.Key.Named))
             BeginInput();
@@ -206,7 +207,8 @@ public sealed partial class TerminalNode : ITextInputTarget
         // AltGr text even with the consumed flags (for example @ becomes NUL).
         var modifiers = (consumed & ControlAlt) == ControlAlt ? key.Modifiers & ~ControlAlt : key.Modifiers;
         Observe(Session.KeyAsync(key.Code, modifiers, text,
-            key.IsRepeat ? EngineKeyAction.Repeat : EngineKeyAction.Press, Unshifted(key), consumed, false));
+            key.IsRepeat ? EngineKeyAction.Repeat : EngineKeyAction.Press, Unshifted(key), consumed, false,
+            optionAsAlt));
     }
 
     private static uint Unshifted(KeyEvent key) => key.Key.IsCharacter ?

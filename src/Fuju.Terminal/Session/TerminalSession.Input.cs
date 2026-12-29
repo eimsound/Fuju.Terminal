@@ -22,14 +22,15 @@ public sealed partial class TerminalSession
     /// <summary>Send a physical key press. Supply text for printable keys in the active layout.</summary>
     public Task SendKeyAsync(KeyCode key, KeyModifiers modifiers = default, string text = "",
         CancellationToken cancellationToken = default) =>
-        KeyAsync(key, modifiers, text, EngineKeyAction.Press, 0, default, false, cancellationToken);
+        KeyAsync(key, modifiers, text, EngineKeyAction.Press, 0, default, false, token: cancellationToken);
 
     internal Task KeyAsync(KeyCode key, KeyModifiers modifiers, string text, EngineKeyAction action,
-        uint unshifted, KeyModifiers consumed, bool composing, CancellationToken token = default)
+        uint unshifted, KeyModifiers consumed, bool composing, bool optionAsAlt = false,
+        CancellationToken token = default)
     {
         var bytes = Encode(text);
         return SendAsync(() => _engine.EncodeKey(PhysicalKey(key), Mods(modifiers), bytes, action,
-            unshifted, Mods(consumed), composing).ToArray(), token);
+            unshifted, Mods(consumed), composing, optionAsAlt).ToArray(), token);
     }
 
     internal Task MouseAsync(EngineMouseAction action, EngineButton button, float x, float y,

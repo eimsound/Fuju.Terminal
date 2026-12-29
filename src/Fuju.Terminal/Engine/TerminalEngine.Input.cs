@@ -8,7 +8,7 @@ internal sealed unsafe partial class TerminalEngine
     // before scheduling an asynchronous write.
     internal ReadOnlySpan<byte> EncodeKey(EngineKey key, EngineMods mods = default,
         ReadOnlySpan<byte> text = default, EngineKeyAction action = EngineKeyAction.Press,
-        uint unshifted = 0, EngineMods consumed = default, bool composing = false)
+        uint unshifted = 0, EngineMods consumed = default, bool composing = false, bool optionAsAlt = false)
     {
         using var call = new Call(this);
         byte[] buffer = _buffer;
@@ -19,7 +19,7 @@ internal sealed unsafe partial class TerminalEngine
                 fixed (byte* output = buffer)
                 {
                     int result = EngineNative.Key(_handle, key, action, mods, consumed, unshifted,
-                        composing ? 1 : 0, input, (nuint)text.Length, output, (nuint)buffer.Length, out var len);
+                        composing ? 1 : 0, optionAsAlt ? 1 : 0, input, (nuint)text.Length, output, (nuint)buffer.Length, out var len);
                     if (!Retry(result, len, ref buffer))
                         return buffer.AsSpan(0, checked((int)len));
                 }

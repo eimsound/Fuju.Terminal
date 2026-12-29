@@ -593,8 +593,8 @@ internal static unsafe partial class EngineNative
 
     [LibraryImport(Module, EntryPoint = "fuju_vt_key")]
     internal static partial int Key(nint engine, EngineKey key, EngineKeyAction action, EngineMods mods,
-        EngineMods consumed, uint unshifted, int composing, byte* text, nuint size, byte* data, nuint cap,
-        out nuint written);
+        EngineMods consumed, uint unshifted, int composing, int option_as_alt, byte* text, nuint size, byte* data,
+        nuint cap, out nuint written);
 
     [LibraryImport(Module, EntryPoint = "fuju_vt_mouse")]
     internal static partial int Mouse(nint engine, EngineMouseAction action, EngineButton button, EngineMods mods,
