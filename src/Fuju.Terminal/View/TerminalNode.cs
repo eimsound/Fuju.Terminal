@@ -9,6 +9,16 @@ public static class TerminalUI
 {
     /// <summary>Creates a view of a host-owned session. The session can outlive this view.</summary>
     public static TerminalNode Terminal(TerminalSession session) => new(session);
+
+    /// <summary>Creates a view of fixed rows of terminal cells.</summary>
+    /// <param name="rows">The rows, from the top.</param>
+    public static TerminalRowsNode Rows(IReadOnlyList<TerminalRow> rows) => new(rows);
+
+    /// <summary>Creates a view of rows of terminal cells laid out for the width it is given.</summary>
+    /// <param name="layout">Returns the rows for a number of columns, as
+    /// <c>columns =&gt; TerminalRow.FromOutput(text, columns)</c>; see
+    /// <see cref="TerminalRowsNode(Func{int, IReadOnlyList{TerminalRow}})"/>.</param>
+    public static TerminalRowsNode Rows(Func<int, IReadOnlyList<TerminalRow>> layout) => new(layout);
 }
 
 /// <summary>A focusable terminal viewport with independent selection and scrollback.</summary>

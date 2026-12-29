@@ -1,0 +1,272 @@
+using System.Text;
+
+namespace Fuju.Terminal;
+
+/// <summary>
+/// One row of terminal cells: a grapheme cluster, a width and attributes in each column. A
+/// <see cref="TerminalRowsNode"/> draws rows as a terminal view does.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Rows are immutable. Build them with <see cref="TerminalRowBuilder"/>, or lay out terminal output with
+/// <see cref="FromOutput(ReadOnlySpan{char}, int)"/>.
+/// </para>
+/// <para>
+/// A wide character takes two columns: its own, with width 2, and the next, with width 0. A row whose next wide
+/// character did not fit ends with an empty column of width 0 before the character continues on the next row.
+/// </para>
+/// </remarks>
+public sealed class TerminalRow
+{
+    private static readonly TerminalRow s_empty = new([], [], false);
+    private readonly EngineCell[] _cells;
+    private readonly uint[] _scalars;
+
+    internal TerminalRow(EngineCell[] cells, uint[] scalars, bool continuation)
+    {
+        _cells = cells;
+        _scalars = scalars;
+        IsContinuation = continuation;
+    }
+
+    internal ReadOnlySpan<EngineCell> Cells => _cells;
+    internal ReadOnlySpan<uint> Scalars => _scalars;
+
+    /// <summary>The number of columns.</summary>
+    public int Columns => _cells.Length;
+
+    /// <summary>
+    /// Whether the row continues the previous one, which ran out of columns. Copied text joins a continuation row to
+    /// the row before it without a line break.
+    /// </summary>
+    public bool IsContinuation { get; }
+
+    /// <summary>The number of columns the cell at a column takes: 1, 2 for a wide character, or 0 for the column a
+    /// wide character covers and for an empty column left at the end of a row by a wide character that did not fit.</summary>
+    /// <param name="column">The column, from 0.</param>
+    public int GetWidth(int column) => Cell(column).Width switch
+    {
+        EngineWidth.Wide => 2,
+        EngineWidth.Narrow => 1,
+        _ => 0
+    };
+
+    /// <summary>The colours and styles of the cell at a column.</summary>
+    /// <param name="column">The column, from 0.</param>
+    public TerminalAttributes GetAttributes(int column) => Cell(column).Attributes;
+
+    /// <summary>The grapheme cluster of the cell at a column, or an empty string for an empty cell and a column of
+    /// width 0. Text with <see cref="TerminalTextStyle.Invisible"/> is returned as it is.</summary>
+    /// <param name="column">The column, from 0.</param>
+    public string GetText(int column)
+    {
+        var builder = new StringBuilder();
+        AppendCell(builder, Cell(column));
+        return builder.ToString();
+    }
+
+    /// <summary>The text this row copies as: trailing blanks are dropped, as a terminal's copy drops them.</summary>
+    public override string ToString() => Join([this]);
+
+    /// <summary>
+    /// The text rows copy as, the same as a terminal copies the same rows: a line break before each row that is not
+    /// a continuation, blanks at the end of each line and blank lines at the end dropped, and wide characters once.
+    /// </summary>
+    /// <param name="rows">The rows, in order.</param>
+    public static string Join(IReadOnlyList<TerminalRow> rows)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        var builder = new StringBuilder();
+        if (rows.Count > 0)
+            AppendText(builder, rows, 0, 0, rows.Count - 1, rows[^1].Columns);
+        return builder.ToString();
+    }
+
+    /// <summary>Lays out terminal output in rows of a number of columns, as a terminal of that width shows it.</summary>
+    /// <param name="text">The output: text with SGR colours and styles, and any other control sequences.</param>
+    /// <param name="columns">The number of columns, from 1 to 32767.</param>
+    /// <returns>The rows from the first to the last with any content, at least one. Each row has
+    /// <paramref name="columns"/> columns. A row that a line feed or a carriage return and line feed starts is not
+    /// a continuation; a row that the text ran onto is.</returns>
+    /// <remarks>
+    /// <para>
+    /// The output goes to a new terminal screen of its own with the terminal's engine, so widths, grapheme clusters,
+    /// tab stops, colours and styles follow the same rules as in a <see cref="TerminalNode"/>. A line feed also returns
+    /// to the first column, as output through a pseudoterminal does.
+    /// </para>
+    /// <para>
+    /// Other control sequences act on that screen only and leave the rows whatever they show after the output:
+    /// cursor movement and erasing overwrite and clear cells, a carriage return rewrites the row, and queries, titles,
+    /// bells, clipboard requests, hyperlinks and images have no effect. The rows show the main screen: what the output
+    /// draws on the alternate screen is dropped. A column count the output sets (DECCOLM) is undone by reflowing to
+    /// <paramref name="columns"/>. Colours the output redefines (OSC 4, 10 and 11) do not apply: cells keep their
+    /// palette entries, whose colours follow the theme. Nothing carries over from one call to the next.
+    /// </para>
+    /// <para>Safe to call from any thread. Each thread reuses one screen.</para>
+    /// </remarks>
+    public static TerminalRow[] FromOutput(ReadOnlySpan<char> text, int columns)
+    {
+        ValidateColumns(columns);
+        return OutputLayout.Current.Layout(text, columns);
+    }
+
+    /// <inheritdoc cref="FromOutput(ReadOnlySpan{char}, int)"/>
+    /// <param name="utf8">The output as UTF-8 bytes: text with SGR colours and styles, and any other control sequences.</param>
+    /// <param name="columns">The number of columns, from 1 to 32767.</param>
+    public static TerminalRow[] FromOutput(ReadOnlySpan<byte> utf8, int columns)
+    {
+        ValidateColumns(columns);
+        return OutputLayout.Current.Layout(utf8, columns);
+    }
+
+    private static void ValidateColumns(int columns)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(columns, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(columns, OutputLayout.MaxColumns);
+    }
+
+    internal static TerminalRow Empty => s_empty;
+
+    internal static string ShownText(IReadOnlyList<TerminalRow> rows)
+    {
+        var builder = new StringBuilder();
+        if (rows.Count > 0)
+            AppendText(builder, rows, 0, 0, rows.Count - 1, rows[^1].Columns, shown: true);
+        return builder.ToString();
+    }
+
+    private ref readonly EngineCell Cell(int column)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)column, (uint)_cells.Length, nameof(column));
+        return ref _cells[column];
+    }
+
+    private void AppendCell(StringBuilder builder, in EngineCell cell)
+    {
+        if (cell.Width is EngineWidth.SpacerHead or EngineWidth.SpacerTail || cell.Scalar == 0)
+            return;
+        if (cell.Count == 0)
+            Append(builder, cell.Scalar);
+        else
+            foreach (uint scalar in _scalars.AsSpan(cell.First, cell.Count))
+                Append(builder, scalar);
+    }
+
+    private static void Append(StringBuilder builder, uint scalar)
+    {
+        Span<char> chars = stackalloc char[2];
+        var rune = Rune.TryCreate(scalar, out var valid) ? valid : Rune.ReplacementChar;
+        builder.Append(chars[..rune.EncodeToUtf16(chars)]);
+    }
+
+    // Plain text of a range, from a start column of the first row to an end column (exclusive) of the last, by the
+    // rules of the engine's formatter with trimming and unwrapping: empty cells and spaces count as blanks, written
+    // only before later text of the same line; rows without text count as blank lines, written only before a later
+    // row with text; a row ends its line unless the next row continues it.
+    // Shown text reads hidden cells as blanks, as assistive technologies read a terminal view.
+    internal static void AppendText(StringBuilder builder, IReadOnlyList<TerminalRow> rows,
+        int startRow, int startColumn, int endRow, int endColumn, bool shown = false)
+    {
+        int blankRows = 0, blankCells = 0;
+        for (int y = startRow; y <= endRow; y++)
+        {
+            var row = rows[y];
+            var cells = row.Cells;
+            int from = y == startRow ? Math.Min(startColumn, cells.Length) : 0;
+            int to = y == endRow ? Math.Clamp(endColumn, from, cells.Length) : cells.Length;
+            bool wrap = y + 1 < rows.Count && rows[y + 1].IsContinuation;
+            bool text = false;
+            for (int x = from; x < to && !text; x++)
+                text = cells[x].Scalar != 0 && cells[x].Width is EngineWidth.Narrow or EngineWidth.Wide;
+            if (!text)
+            {
+                blankRows++;
+                continue;
+            }
+            builder.Append('\n', blankRows);
+            blankRows = wrap ? 0 : 1;
+            if (!row.IsContinuation)
+                blankCells = 0;
+            for (int x = from; x < to; x++)
+            {
+                ref readonly var cell = ref cells[x];
+                if (cell.Width is EngineWidth.SpacerHead or EngineWidth.SpacerTail)
+                    continue;
+                if (cell.Scalar is 0 or ' ' || (shown && (cell.Style & EngineStyle.Invisible) != 0))
+                {
+                    blankCells++;
+                    continue;
+                }
+                builder.Append(' ', blankCells);
+                blankCells = 0;
+                row.AppendCell(builder, cell);
+            }
+        }
+    }
+}
+
+/// <summary>Builds a <see cref="TerminalRow"/> one cell at a time.</summary>
+/// <remarks>The builder can be reused: <see cref="ToRow"/> copies the cells and <see cref="Clear"/> empties it.</remarks>
+public sealed class TerminalRowBuilder
+{
+    private EngineCell[] _cells = new EngineCell[16];
+    private uint[] _scalars = new uint[8];
+    private int _count, _scalarCount;
+
+    /// <summary>The number of columns so far.</summary>
+    public int Columns => _count;
+
+    /// <summary>Whether the row continues the previous one: copied text joins it to that row without a line break.</summary>
+    public bool IsContinuation { get; set; }
+
+    /// <summary>Appends a cell.</summary>
+    /// <param name="text">One grapheme cluster: a character with any combining marks, or an emoji sequence. Empty
+    /// for an empty cell. The builder does not check the cluster, and draws the text in the cell as it is.</param>
+    /// <param name="width">The columns the cell takes: 1, or 2 for a wide character, which also takes the next column.</param>
+    /// <param name="attributes">The cell's colours and styles.</param>
+    /// <returns>The builder.</returns>
+    public TerminalRowBuilder Append(ReadOnlySpan<char> text, int width = 1, TerminalAttributes attributes = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(width, 2);
+        if (_count + width > _cells.Length)
+            Array.Resize(ref _cells, Math.Max(_count + width, _cells.Length * 2));
+
+        uint first = 0;
+        int count = 0, start = _scalarCount;
+        while (!text.IsEmpty)
+        {
+            Rune.DecodeFromUtf16(text, out var rune, out int used);
+            text = text[used..];
+            if (count++ == 0)
+                first = (uint)rune.Value;
+            if (_scalarCount == _scalars.Length)
+                Array.Resize(ref _scalars, _scalars.Length * 2);
+            _scalars[_scalarCount++] = (uint)rune.Value;
+        }
+        if (count <= 1)
+        {
+            _scalarCount = start;
+            count = 0;
+        }
+
+        _cells[_count++] = EngineCell.Create(first, count == 0 ? 0 : start, count,
+            width == 2 ? EngineWidth.Wide : EngineWidth.Narrow, attributes);
+        if (width == 2)
+            _cells[_count++] = EngineCell.Create(0, 0, 0, EngineWidth.SpacerTail, attributes);
+        return this;
+    }
+
+    /// <summary>Creates a row of the cells so far.</summary>
+    public TerminalRow ToRow() => _count == 0 && !IsContinuation ? TerminalRow.Empty :
+        new(_cells.AsSpan(0, _count).ToArray(), _scalars.AsSpan(0, _scalarCount).ToArray(), IsContinuation);
+
+    /// <summary>Removes the cells and clears <see cref="IsContinuation"/>.</summary>
+    /// <returns>The builder.</returns>
+    public TerminalRowBuilder Clear()
+    {
+        _count = _scalarCount = 0;
+        IsContinuation = false;
+        return this;
+    }
+}

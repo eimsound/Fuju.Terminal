@@ -15,6 +15,50 @@ internal partial struct EngineCell
 
     private readonly int PaletteIndex(int shift) =>
         (int)((_metadata >> shift) & EngineNative.IndexMask) - EngineNative.PaletteBias;
+
+    internal readonly TerminalAttributes Attributes => new()
+    {
+        Foreground = TerminalColor.FromEngine(Foreground, ForegroundIndex),
+        Background = TerminalColor.FromEngine(Background, BackgroundIndex),
+        UnderlineColor = TerminalColor.FromEngine(UnderlineColor, UnderlineIndex),
+        Style = (TerminalTextStyle)Style,
+        Underline = (TerminalUnderline)Underline
+    };
+
+    // A cell of a row built outside the engine. Grapheme scalars live out of line from first.
+    internal static EngineCell Create(uint scalar, int first, int count, EngineWidth width, in TerminalAttributes attributes)
+    {
+        var cell = new EngineCell { Scalar = scalar, First = first, Count = count, Width = width };
+        cell.SetAttributes(attributes);
+        return cell;
+    }
+
+    // Keep what a row shows: drop links, prompts and image placeholders, and give palette entries
+    // their xterm colours so a palette the output redefined does not apply.
+    internal void Detach()
+    {
+        if (IsImagePlaceholder)
+        {
+            Scalar = 0;
+            Count = 0;
+        }
+        Semantic = EngineSemantic.Output;
+        SetAttributes(Attributes);
+    }
+
+    private void SetAttributes(in TerminalAttributes attributes)
+    {
+        Foreground = attributes.Foreground.Argb;
+        Background = attributes.Background.Argb;
+        UnderlineColor = attributes.UnderlineColor.Argb;
+        _flags = ((uint)attributes.Style & EngineNative.StyleMask) |
+            (((uint)attributes.Underline << EngineNative.UnderlineShift) & EngineNative.UnderlineMask);
+        _metadata = Index(attributes.Foreground, EngineNative.FgShift) | Index(attributes.Background, EngineNative.BgShift) |
+            Index(attributes.UnderlineColor, EngineNative.UlShift);
+    }
+
+    private static uint Index(TerminalColor color, int shift) =>
+        color.PaletteIndex < 0 ? 0 : (uint)(color.PaletteIndex + EngineNative.PaletteBias) << shift;
 }
 
 internal readonly struct EngineCursor(int x, int y, bool visible, bool blink, EngineCursorShape shape,
