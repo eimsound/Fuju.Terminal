@@ -69,16 +69,34 @@ and copies the line's rows without line breaks where the text ran onto the next 
 ```csharp
 public sealed record OutputLine(long Id, string Text);
 
-public sealed class OutputLines(StateList<OutputLine> lines) : Component
+public sealed class OutputLines(StateList<OutputLine> lines, string query) : Component
 {
     protected override Node Build() =>
         List(() => lines, line => line.Id,
-                line => Rows(columns => TerminalRow.FromOutput(line.Text, columns)))
+                line => Rows(columns => Mark(TerminalRow.FromOutput(line.Text, columns), query)))
             .Grow()
             .SelectionArea()
             .AccessibleName("Output");
+
+    // Search matches are found in the copied text of the rows shown, and drawn inverted.
+    private static TerminalRow[] Mark(TerminalRow[] rows, string query)
+    {
+        if (query.Length == 0)
+            return rows;
+        string text = TerminalRow.Join(rows);
+        for (int at = text.IndexOf(query, StringComparison.OrdinalIgnoreCase); at >= 0;
+            at = text.IndexOf(query, at + query.Length, StringComparison.OrdinalIgnoreCase))
+            rows = TerminalRow.WithAttributes(rows, at, query.Length,
+                static a => a with { Style = a.Style ^ TerminalTextStyle.Inverse });
+        return rows;
+    }
 }
 ```
+
+`TerminalRow.WithAttributes` changes the cells that a range of `TerminalRow.Join(rows)` comes from, so find
+matches in the text of the rows you show. To filter lines, keep each line's text from one fixed width, such as
+`TerminalRow.Join(TerminalRow.FromOutput(text, 256))`, computed once per line. Very wide layouts cost much more:
+each row holds every column.
 
 The view's copy matches a terminal's: blanks at the end of a line and blank lines at the end are dropped, and
 a wide character is copied once. `TerminalRow.Join(rows)` gives the same text. A row view has no scrolling, cursor or
