@@ -2,6 +2,8 @@
 
   <PropertyGroup>
     <IsPackable>false</IsPackable>
+    <!-- The tests run as a Native AOT executable, the form an application ships in (dotnet publish -r <rid>). -->
+    <PublishAot>true</PublishAot>
     <TerminalTestRid>$(RuntimeIdentifier)</TerminalTestRid>
     <TerminalTestRid Condition="'$(TerminalTestRid)' == ''">$(NETCoreSdkPortableRuntimeIdentifier)</TerminalTestRid>
   </PropertyGroup>

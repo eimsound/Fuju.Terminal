@@ -1,3 +1,10 @@
+# Builds the native archive of every target the package carries (the TerminalTarget items of the library's project),
+# packs the package and checks it. Build and test (build.yml) calls it on every push, and Release (release.yml) with the
+# version to pack.
+#
+# Every archive is built on Linux x64. An archive is kept in the cache under a key of what it is built from, so a target
+# is compiled only when the native sources, the build scripts or the tools named here changed; otherwise its job takes
+# the archive from the cache and passes it on.
 name: Package
 
 on:
@@ -22,6 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       targets: ${{ steps.plan.outputs.targets }}
+      sdk: ${{ steps.plan.outputs.sdk }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -32,6 +40,7 @@ jobs:
         run: |
           targets=$(dotnet msbuild src/Fuju.Terminal -getItem:TerminalTarget | jq -ce '[.Items.TerminalTarget[].Identity]')
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "sdk=$(dotnet --version)" >> "$GITHUB_OUTPUT"
 
   native:
     needs: plan
@@ -49,7 +58,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # What the archive is built from: the native sources and scripts, the bindings the build checks them against, this
+      # file's tool versions and, for the browser, the .NET SDK, whose WebAssembly workload brings its compiler.
+      - name: Restore the archive
+        id: archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/out/${{ matrix.target }}
+          key: native-${{ matrix.target }}-${{ endsWith(matrix.target, '-emscripten') && needs.plan.outputs.sdk || 'any' }}-${{ hashFiles('native/**', 'build/wasm.sh', 'src/Fuju.Terminal/Engine/EngineNative.g.cs', '.github/workflows/package.yml') }}
+
       - name: Install Zig
+        if: steps.archive.outputs.cache-hit != 'true'
         working-directory: ${{ runner.temp }}
         run: |
           version=0.17.1
@@ -61,7 +80,7 @@ jobs:
           echo "$PWD/$dir" >> "$GITHUB_PATH"
 
       - name: Install the Android NDK
-        if: endsWith(matrix.target, '-android')
+        if: steps.archive.outputs.cache-hit != 'true' && endsWith(matrix.target, '-android')
         run: |
           ndk=27.1.12297006
           sdkmanager=$(printf '%s\n' "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)
@@ -70,18 +89,19 @@ jobs:
           echo "NDK=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        if: endsWith(matrix.target, '-emscripten')
+        if: steps.archive.outputs.cache-hit != 'true' && endsWith(matrix.target, '-emscripten')
         with:
           global-json-file: global.json
 
       - name: Install LLVM archive tools
-        if: "!endsWith(matrix.target, '-emscripten')"
+        if: steps.archive.outputs.cache-hit != 'true' && !endsWith(matrix.target, '-emscripten')
         run: |
           sudo apt-get update
           sudo apt-get install -y llvm-19
           echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
 
       - name: Compile the archive
+        if: steps.archive.outputs.cache-hit != 'true'
         run: |
           python3 -c 'import sys; sys.version_info >= (3, 9) or sys.exit("Binding verification requires Python 3.9 or later")'
           if [[ "$TARGET" == *-emscripten ]]; then
@@ -90,10 +110,6 @@ jobs:
           else
             sh native/build.sh "$TARGET"
           fi
-
-      - name: Link the untrimmed browser sample
-        if: endsWith(matrix.target, '-emscripten')
-        run: dotnet build samples/TerminalSample -c Debug -r browser-wasm
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

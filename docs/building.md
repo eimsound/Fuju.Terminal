@@ -91,10 +91,11 @@ dotnet pack src/Fuju.Terminal -c Release -p:RequireAllTerminalTargets=true
 ```
 
 [Build and test](../.github/workflows/build.yml) runs on pull requests and pushes to `main`.
-It builds every archive in the [project](../src/Fuju.Terminal/Fuju.Terminal.csproj) on Linux x64, checks
-the packed files and Android alignment, and builds the solution and runs tests on Linux x64,
-Linux arm64 and Windows x64. Each desktop job also publishes the sample with Native AOT.
-A skipped test fails the job.
+It takes every archive in the [project](../src/Fuju.Terminal/Fuju.Terminal.csproj), built on Linux x64, checks
+the packed files and Android alignment, links the sample for the browser, and builds the solution on Linux x64,
+Linux arm64 and Windows x64. Each of those publishes the tests as a Native AOT executable and runs them once.
+A skipped test fails the job. An archive is compiled only when the native sources, the build scripts or the
+tools changed; otherwise it comes from the cache.
 
 Run [Release](../.github/workflows/release.yml) manually in Actions. It uses the
 [same package workflow](../.github/workflows/package.yml) and keeps the `packages` artifact.
