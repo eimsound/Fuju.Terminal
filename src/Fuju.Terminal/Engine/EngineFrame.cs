@@ -46,7 +46,7 @@ internal partial struct EngineCell
         SetAttributes(Attributes);
     }
 
-    private void SetAttributes(in TerminalAttributes attributes)
+    internal void SetAttributes(in TerminalAttributes attributes)
     {
         Foreground = attributes.Foreground.Argb;
         Background = attributes.Background.Argb;

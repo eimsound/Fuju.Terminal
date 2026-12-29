@@ -147,6 +147,39 @@ public sealed class TerminalRowsTests
     }
 
     [TestMethod]
+    public void RangesOfTheCopiedTextChangeTheCellsTheyComeFrom()
+    {
+        // Wide characters across a wrap, hidden text, blanks between words and trailing blanks on a continuation row.
+        var rows = TerminalRow.FromOutput("ab  中文字\e[8mxy\e[0mz end   \nnext", 6);
+        const string text = "ab  中文字xyz end\nnext";
+        Assert.AreEqual(5, rows.Length);
+        Assert.AreEqual(text, TerminalRow.Join(rows));
+
+        static TerminalAttributes Mark(TerminalAttributes a) => a with { Style = a.Style | TerminalTextStyle.Inverse };
+        var marked = rows;
+        foreach (string match in new[] { "  中文", "yz e", "d\nn" })
+            marked = TerminalRow.WithAttributes(marked, text.IndexOf(match, StringComparison.Ordinal), match.Length, Mark);
+        marked = TerminalRow.WithAttributes(marked, 100, 5, Mark);
+
+        (int, int)[] expected = [(0, 2), (0, 3), (0, 4), (0, 5), (1, 0), (1, 1), (1, 5), (2, 0), (2, 1), (2, 2), (2, 4), (4, 0)];
+        for (int y = 0; y < rows.Length; y++)
+            for (int x = 0; x < rows[y].Columns; x++)
+                Assert.AreEqual(expected.Contains((y, x)),
+                    (marked[y].GetAttributes(x).Style & TerminalTextStyle.Inverse) != 0, $"cell {x},{y}");
+        Assert.AreSame(rows[3], marked[3]);
+        Assert.AreEqual(text, TerminalRow.Join(marked));
+        Assert.AreEqual(TerminalTextStyle.Invisible | TerminalTextStyle.Inverse, marked[1].GetAttributes(5).Style);
+
+        // Inside a grapheme cluster the whole cell changes.
+        var cluster = TerminalRow.FromOutput("xe\u0301y", 5);
+        var one = TerminalRow.WithAttributes(cluster, 2, 1, Mark)[0];
+        Assert.AreEqual(TerminalTextStyle.Inverse, one.GetAttributes(1).Style);
+        Assert.AreEqual(TerminalTextStyle.None, one.GetAttributes(0).Style);
+        Assert.AreEqual(TerminalTextStyle.None, one.GetAttributes(2).Style);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TerminalRow.WithAttributes(cluster, -1, 1, Mark));
+    }
+
+    [TestMethod]
     public void BuiltRowsMatchLaidOutRows()
     {
         var bold = new TerminalAttributes { Style = TerminalTextStyle.Bold, Foreground = TerminalColor.Rgb(1, 2, 3) };

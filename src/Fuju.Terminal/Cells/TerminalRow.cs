@@ -82,6 +82,82 @@ public sealed class TerminalRow
         return builder.ToString();
     }
 
+    /// <summary>
+    /// Changes the attributes of the cells that a range of the rows' copied text comes from, as to mark a search match
+    /// found in <see cref="Join"/>'s text.
+    /// </summary>
+    /// <param name="rows">The rows, in order.</param>
+    /// <param name="start">Where the range starts in the text <see cref="Join"/> gives for <paramref name="rows"/>, in
+    /// UTF-16 code units.</param>
+    /// <param name="length">The length of the range in UTF-16 code units.</param>
+    /// <param name="change">Gives a cell's new attributes from its current ones.</param>
+    /// <returns>The rows in a new array: a changed copy of each row with a cell in the range, and the same object for
+    /// each other row.</returns>
+    /// <remarks>
+    /// <para>
+    /// A range that starts or ends inside a cell's text, as inside a grapheme cluster or a surrogate pair, takes the
+    /// whole cell, and a wide character's change covers both its columns. A space the text has for blanks between
+    /// words comes from the blank cell it stands for. Line breaks have no cells. The part of a range past the end of
+    /// the text changes nothing.
+    /// </para>
+    /// <para>Each call reads the text from the first row to the end of the range once, so marking several matches of
+    /// a line costs about as much as reading the line once for each.</para>
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="start"/> or <paramref name="length"/> is
+    /// negative.</exception>
+    public static TerminalRow[] WithAttributes(IReadOnlyList<TerminalRow> rows, int start, int length,
+        Func<TerminalAttributes, TerminalAttributes> change)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        ArgumentNullException.ThrowIfNull(change);
+        ArgumentOutOfRangeException.ThrowIfNegative(start);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        var result = new TerminalRow[rows.Count];
+        for (int i = 0; i < result.Length; i++)
+            result[i] = rows[i];
+        if (length == 0 || rows.Count == 0)
+            return result;
+
+        var marker = new RangeMarker(rows, start, (int)Math.Min(int.MaxValue, (long)start + length));
+        Walk(rows, 0, 0, rows.Count - 1, rows[^1].Columns, false, ref marker);
+        for (int y = 0; y < result.Length; y++)
+            if (marker.Marks[y] is { } marks)
+                result[y] = rows[y].WithAttributes(marks, change);
+        return result;
+    }
+
+    // Marks the cells whose characters of the text fall in a range.
+    private struct RangeMarker(IReadOnlyList<TerminalRow> rows, int start, int end) : ITextVisitor
+    {
+        private readonly List<(int Row, int Column)> _blanks = [];
+        private int _offset;
+        internal readonly bool[]?[] Marks = new bool[rows.Count][];
+
+        public readonly bool Done => _offset >= end;
+
+        public readonly void Blank(int row, int column) => _blanks.Add((row, column));
+
+        public void WriteBlanks()
+        {
+            foreach (var (row, column) in _blanks)
+                Mark(row, column, 1);
+            _blanks.Clear();
+        }
+
+        public readonly void DropBlanks() => _blanks.Clear();
+
+        public void Write(TerminalRow row, int y, int x) => Mark(y, x, row.TextLength(x));
+
+        public void Break(int count) => _offset += count;
+
+        private void Mark(int row, int column, int length)
+        {
+            if (_offset < end && _offset + length > start)
+                (Marks[row] ??= new bool[rows[row].Columns])[column] = true;
+            _offset += length;
+        }
+    }
+
     /// <summary>Lays out terminal output in rows of a number of columns, as a terminal of that width shows it.</summary>
     /// <param name="text">The output: text with SGR colours and styles, and any other control sequences.</param>
     /// <param name="columns">The number of columns, from 1 to 32767.</param>
@@ -159,16 +235,50 @@ public sealed class TerminalRow
         builder.Append(chars[..rune.EncodeToUtf16(chars)]);
     }
 
-    // Plain text of a range, from a start column of the first row to an end column (exclusive) of the last, by the
-    // rules of the engine's formatter with trimming and unwrapping: empty cells and spaces count as blanks, written
-    // only before later text of the same line; rows without text count as blank lines, written only before a later
-    // row with text; a row ends its line unless the next row continues it.
+    // Plain text of a range, from a start column of the first row to an end column (exclusive) of the last.
     // Shown text reads hidden cells as blanks, as assistive technologies read a terminal view.
     internal static void AppendText(StringBuilder builder, IReadOnlyList<TerminalRow> rows,
         int startRow, int startColumn, int endRow, int endColumn, bool shown = false)
     {
-        int blankRows = 0, blankCells = 0;
-        for (int y = startRow; y <= endRow; y++)
+        var writer = new TextWriter(builder);
+        Walk(rows, startRow, startColumn, endRow, endColumn, shown, ref writer);
+    }
+
+    // What a walk of the text reports, in order: blanks that may become spaces, the spaces they became or their
+    // removal, a cell's text and line breaks. Each character of the text comes from one report.
+    internal interface ITextVisitor
+    {
+        bool Done { get; }
+        void Blank(int row, int column);
+        void WriteBlanks();
+        void DropBlanks();
+        void Write(TerminalRow row, int y, int x);
+        void Break(int count);
+    }
+
+    private struct TextWriter(StringBuilder builder) : ITextVisitor
+    {
+        private int _blanks;
+        public readonly bool Done => false;
+        public void Blank(int row, int column) => _blanks++;
+        public void WriteBlanks()
+        {
+            builder.Append(' ', _blanks);
+            _blanks = 0;
+        }
+        public void DropBlanks() => _blanks = 0;
+        public readonly void Write(TerminalRow row, int y, int x) => row.AppendCell(builder, row._cells[x]);
+        public readonly void Break(int count) => builder.Append('\n', count);
+    }
+
+    // The rules of the engine's formatter with trimming and unwrapping: empty cells and spaces count as blanks,
+    // written only before later text of the same line; rows without text count as blank lines, written only before
+    // a later row with text; a row ends its line unless the next row continues it.
+    internal static void Walk<T>(IReadOnlyList<TerminalRow> rows, int startRow, int startColumn, int endRow,
+        int endColumn, bool shown, ref T visitor) where T : struct, ITextVisitor
+    {
+        int blankRows = 0;
+        for (int y = startRow; y <= endRow && !visitor.Done; y++)
         {
             var row = rows[y];
             var cells = row.Cells;
@@ -183,10 +293,10 @@ public sealed class TerminalRow
                 blankRows++;
                 continue;
             }
-            builder.Append('\n', blankRows);
+            visitor.Break(blankRows);
             blankRows = wrap ? 0 : 1;
             if (!row.IsContinuation)
-                blankCells = 0;
+                visitor.DropBlanks();
             for (int x = from; x < to; x++)
             {
                 ref readonly var cell = ref cells[x];
@@ -194,14 +304,40 @@ public sealed class TerminalRow
                     continue;
                 if (cell.Scalar is 0 or ' ' || (shown && (cell.Style & EngineStyle.Invisible) != 0))
                 {
-                    blankCells++;
+                    visitor.Blank(y, x);
                     continue;
                 }
-                builder.Append(' ', blankCells);
-                blankCells = 0;
-                row.AppendCell(builder, cell);
+                visitor.WriteBlanks();
+                visitor.Write(row, y, x);
             }
         }
+    }
+
+    internal int TextLength(int x)
+    {
+        ref readonly var cell = ref _cells[x];
+        if (cell.Count == 0)
+            return Rune.TryCreate(cell.Scalar, out var rune) ? rune.Utf16SequenceLength : 1;
+        int length = 0;
+        foreach (uint scalar in _scalars.AsSpan(cell.First, cell.Count))
+            length += Rune.TryCreate(scalar, out var rune) ? rune.Utf16SequenceLength : 1;
+        return length;
+    }
+
+    // A copy with other attributes in the marked columns, and in the columns their wide characters cover.
+    internal TerminalRow WithAttributes(ReadOnlySpan<bool> marked, Func<TerminalAttributes, TerminalAttributes> change)
+    {
+        var cells = _cells.ToArray();
+        for (int x = 0; x < cells.Length; x++)
+        {
+            if (!marked[x])
+                continue;
+            var attributes = change(cells[x].Attributes);
+            cells[x].SetAttributes(attributes);
+            if (x + 1 < cells.Length && cells[x + 1].Width == EngineWidth.SpacerTail)
+                cells[x + 1].SetAttributes(attributes);
+        }
+        return new(cells, _scalars, IsContinuation);
     }
 }
 
