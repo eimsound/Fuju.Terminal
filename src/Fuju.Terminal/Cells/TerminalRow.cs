@@ -100,25 +100,65 @@ public sealed class TerminalRow
     /// words comes from the blank cell it stands for. Line breaks have no cells. The part of a range past the end of
     /// the text changes nothing.
     /// </para>
-    /// <para>Each call reads the text from the first row to the end of the range once, so marking several matches of
-    /// a line costs about as much as reading the line once for each.</para>
+    /// <para>Each call reads the text from the first row to the end of the range and copies the rows it changes. To
+    /// mark many matches, pass them all to
+    /// <see cref="WithAttributes(IReadOnlyList{TerminalRow}, ReadOnlySpan{ValueTuple{int, int}}, Func{TerminalAttributes, TerminalAttributes})"/>
+    /// in one call: one call per match costs about as much as reading the text once for each.</para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="start"/> or <paramref name="length"/> is
     /// negative.</exception>
     public static TerminalRow[] WithAttributes(IReadOnlyList<TerminalRow> rows, int start, int length,
         Func<TerminalAttributes, TerminalAttributes> change)
     {
-        ArgumentNullException.ThrowIfNull(rows);
-        ArgumentNullException.ThrowIfNull(change);
         ArgumentOutOfRangeException.ThrowIfNegative(start);
         ArgumentOutOfRangeException.ThrowIfNegative(length);
+        return WithAttributes(rows, [(start, length)], change);
+    }
+
+    /// <summary>
+    /// Changes the attributes of the cells that ranges of the rows' copied text come from, as to mark all the search
+    /// matches found in <see cref="Join"/>'s text, in one pass over the text.
+    /// </summary>
+    /// <param name="rows">The rows, in order.</param>
+    /// <param name="ranges">The ranges in the text <see cref="Join"/> gives for <paramref name="rows"/>, each a start
+    /// and a length in UTF-16 code units, in order of their starts.</param>
+    /// <param name="change">Gives a cell's new attributes from its current ones.</param>
+    /// <returns>The rows in a new array: a changed copy of each row with a cell in a range, and the same object for
+    /// each other row.</returns>
+    /// <remarks>
+    /// <para>
+    /// Each range takes cells as in
+    /// <see cref="WithAttributes(IReadOnlyList{TerminalRow}, int, int, Func{TerminalAttributes, TerminalAttributes})"/>.
+    /// Ranges may touch, overlap and share a cell: <paramref name="change"/> applies once to each cell in any range.
+    /// Empty ranges and the parts of ranges past the end of the text change nothing.
+    /// </para>
+    /// <para>
+    /// The call reads the text once, up to the end of the last range, and copies each row it changes once, so its
+    /// cost grows with the length of the text and the number of ranges. To draw one range differently, as the
+    /// current match, pass the others or all of them here, then change that range with a second call.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">A range's start or length is negative.</exception>
+    /// <exception cref="ArgumentException">A range starts before the range before it.</exception>
+    public static TerminalRow[] WithAttributes(IReadOnlyList<TerminalRow> rows,
+        ReadOnlySpan<(int Start, int Length)> ranges, Func<TerminalAttributes, TerminalAttributes> change)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        ArgumentNullException.ThrowIfNull(change);
+        for (int i = 0; i < ranges.Length; i++)
+        {
+            if (ranges[i].Start < 0 || ranges[i].Length < 0)
+                throw new ArgumentOutOfRangeException(nameof(ranges), ranges[i], "A range's start or length is negative.");
+            if (i > 0 && ranges[i].Start < ranges[i - 1].Start)
+                throw new ArgumentException($"The range at {i} starts before the range before it.", nameof(ranges));
+        }
         var result = new TerminalRow[rows.Count];
         for (int i = 0; i < result.Length; i++)
             result[i] = rows[i];
-        if (length == 0 || rows.Count == 0)
+        if (ranges.IsEmpty || rows.Count == 0)
             return result;
 
-        var marker = new RangeMarker(rows, start, (int)Math.Min(int.MaxValue, (long)start + length));
+        var marker = new RangeMarker(rows, ranges);
         Walk(rows, 0, 0, rows.Count - 1, rows[^1].Columns, false, ref marker);
         for (int y = 0; y < result.Length; y++)
             if (marker.Marks[y] is { } marks)
@@ -126,14 +166,18 @@ public sealed class TerminalRow
         return result;
     }
 
-    // Marks the cells whose characters of the text fall in a range.
-    private struct RangeMarker(IReadOnlyList<TerminalRow> rows, int start, int end) : ITextVisitor
+    // Marks the cells whose characters of the text fall in ranges ordered by their starts. Ranges that end before
+    // the current character are passed once, so the walk costs the text's length and the number of ranges.
+    private ref struct RangeMarker(IReadOnlyList<TerminalRow> rows, ReadOnlySpan<(int Start, int Length)> ranges)
+        : ITextVisitor
     {
+        private readonly ReadOnlySpan<(int Start, int Length)> _ranges = ranges;
         private readonly List<(int Row, int Column)> _blanks = [];
-        private int _offset;
+        private long _offset;
+        private int _next;
         internal readonly bool[]?[] Marks = new bool[rows.Count][];
 
-        public readonly bool Done => _offset >= end;
+        public readonly bool Done => _next >= _ranges.Length;
 
         public readonly void Blank(int row, int column) => _blanks.Add((row, column));
 
@@ -152,7 +196,10 @@ public sealed class TerminalRow
 
         private void Mark(int row, int column, int length)
         {
-            if (_offset < end && _offset + length > start)
+            while (_next < _ranges.Length && (long)_ranges[_next].Start + _ranges[_next].Length <= _offset)
+                _next++;
+            // Later ranges start no earlier than this one, so none of them reaches the cell if this one starts after it.
+            if (_next < _ranges.Length && _ranges[_next].Start < _offset + length)
                 (Marks[row] ??= new bool[rows[row].Columns])[column] = true;
             _offset += length;
         }
@@ -275,7 +322,7 @@ public sealed class TerminalRow
     // written only before later text of the same line; rows without text count as blank lines, written only before
     // a later row with text; a row ends its line unless the next row continues it.
     internal static void Walk<T>(IReadOnlyList<TerminalRow> rows, int startRow, int startColumn, int endRow,
-        int endColumn, bool shown, ref T visitor) where T : struct, ITextVisitor
+        int endColumn, bool shown, ref T visitor) where T : struct, ITextVisitor, allows ref struct
     {
         int blankRows = 0;
         for (int y = startRow; y <= endRow && !visitor.Done; y++)

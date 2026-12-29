@@ -156,19 +156,32 @@ public sealed class TerminalRowsTests
         Assert.AreEqual(text, TerminalRow.Join(rows));
 
         static TerminalAttributes Mark(TerminalAttributes a) => a with { Style = a.Style | TerminalTextStyle.Inverse };
-        var marked = rows;
-        foreach (string match in new[] { "  中文", "yz e", "d\nn" })
-            marked = TerminalRow.WithAttributes(marked, text.IndexOf(match, StringComparison.Ordinal), match.Length, Mark);
-        marked = TerminalRow.WithAttributes(marked, 100, 5, Mark);
+        // Touching ranges, a range across a wrap, one that ends past the text and one wholly past it.
+        (int, int)[] ranges = [(0, 2), .. new[] { "  中文", "yz e", "d\nn" }
+            .Select(match => (text.IndexOf(match, StringComparison.Ordinal), match.Length)), (text.Length - 2, 10), (100, 5)];
+        var marked = TerminalRow.WithAttributes(rows, ranges, Mark);
+        var oneByOne = rows;
+        foreach (var (start, length) in ranges)
+            oneByOne = TerminalRow.WithAttributes(oneByOne, start, length, Mark);
 
-        (int, int)[] expected = [(0, 2), (0, 3), (0, 4), (0, 5), (1, 0), (1, 1), (1, 5), (2, 0), (2, 1), (2, 2), (2, 4), (4, 0)];
+        (int, int)[] expected = [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (1, 0), (1, 1), (1, 5), (2, 0), (2, 1),
+            (2, 2), (2, 4), (4, 0), (4, 2), (4, 3)];
         for (int y = 0; y < rows.Length; y++)
             for (int x = 0; x < rows[y].Columns; x++)
+            {
                 Assert.AreEqual(expected.Contains((y, x)),
                     (marked[y].GetAttributes(x).Style & TerminalTextStyle.Inverse) != 0, $"cell {x},{y}");
+                Assert.AreEqual(oneByOne[y].GetAttributes(x), marked[y].GetAttributes(x), $"cell {x},{y} one by one");
+            }
         Assert.AreSame(rows[3], marked[3]);
         Assert.AreEqual(text, TerminalRow.Join(marked));
         Assert.AreEqual(TerminalTextStyle.Invisible | TerminalTextStyle.Inverse, marked[1].GetAttributes(5).Style);
+
+        // A cell in overlapping ranges changes once; ranges out of order are refused.
+        static TerminalAttributes Flip(TerminalAttributes a) => a with { Style = a.Style ^ TerminalTextStyle.Inverse };
+        Assert.AreEqual(TerminalTextStyle.Inverse, TerminalRow.WithAttributes(rows, [(0, 2), (1, 1)], Flip)[0].GetAttributes(1).Style);
+        Assert.ThrowsExactly<ArgumentException>(() => TerminalRow.WithAttributes(rows, [(2, 1), (1, 1)], Mark));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TerminalRow.WithAttributes(rows, [(0, -1)], Mark));
 
         // Inside a grapheme cluster the whole cell changes.
         var cluster = TerminalRow.FromOutput("xe\u0301y", 5);
