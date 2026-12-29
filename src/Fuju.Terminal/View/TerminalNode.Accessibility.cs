@@ -37,7 +37,7 @@ public sealed partial class TerminalNode
         var actions = SemanticActions.SetTextSelection;
         if (Frame.History > 0)
             actions |= SemanticActions.ScrollDown | SemanticActions.ScrollUp;
-        semantics.ReadOnly(!CanWrite).Scroll(double.NaN, double.NaN, Frame.Top * _height, Frame.History * _height)
+        semantics.ReadOnly(!CanWrite).Scroll(double.NaN, double.NaN, Frame.Top * _grid.Height, Frame.History * _grid.Height)
             .Actions(actions);
         if (Selection is { } selection)
         {
@@ -79,13 +79,13 @@ public sealed partial class TerminalNode
         public override TextSource Source => Lines;
 
         protected override Rect LineBounds(int paragraph, int line) =>
-            new(owner._origin.X, owner._origin.Y + paragraph * owner._height, Lines.Columns * owner._width, owner._height);
+            new(owner._origin.X, owner._origin.Y + paragraph * owner._grid.Height, Lines.Columns * owner._grid.Width, owner._grid.Height);
 
         protected override (float Left, float Width) CharacterBounds(int paragraph, int line, int start, int end)
         {
             int left = Lines.Column(paragraph, start);
             int right = Lines.Column(paragraph, end);
-            return (owner._origin.X + left * owner._width, (right - left) * owner._width);
+            return (owner._origin.X + left * owner._grid.Width, (right - left) * owner._grid.Width);
         }
     }
 

@@ -13,8 +13,8 @@ public sealed partial class TerminalNode
     private float _wheelX, _wheelY;
 
     private TerminalPoint CellAt(Point local) => new(
-        Math.Clamp((int)((local.X - _origin.X) / _width), 0, Frame.Columns - 1),
-        Frame.Top + Math.Clamp((int)((local.Y - _origin.Y) / _height), 0, Frame.Rows.Length - 1));
+        Math.Clamp((int)((local.X - _origin.X) / _grid.Width), 0, Frame.Columns - 1),
+        Frame.Top + Math.Clamp((int)((local.Y - _origin.Y) / _grid.Height), 0, Frame.Rows.Length - 1));
 
     private bool ReportsMouse(KeyModifiers mods) =>
         _view is { Frame.MouseTracking: true } && ScrollOffset == 0 && (mods & KeyModifiers.Shift) == 0;
@@ -24,7 +24,7 @@ public sealed partial class TerminalNode
         if (!CanWrite)
             return;
         Observe(Session.MouseAsync(action, button,
-            Math.Max(0, (local.X - _origin.X) * _cellWidth / _width), Math.Max(0, (local.Y - _origin.Y) * _cellHeight / _height),
+            Math.Max(0, (local.X - _origin.X) * _cellWidth / _grid.Width), Math.Max(0, (local.Y - _origin.Y) * _cellHeight / _grid.Height),
             mods, action == EngineMouseAction.Motion && button != EngineButton.None));
     }
 
@@ -44,8 +44,8 @@ public sealed partial class TerminalNode
         Focus();
         var point = CellAt(args.Position);
         if (args.Button == PointerButton.Primary && (args.Modifiers & (KeyModifiers.Control | KeyModifiers.Meta)) != 0 &&
-            args.Position.X >= _origin.X && args.Position.X < _origin.X + Frame.Columns * _width &&
-            args.Position.Y >= _origin.Y && args.Position.Y < _origin.Y + Frame.Rows.Length * _height &&
+            args.Position.X >= _origin.X && args.Position.X < _origin.X + Frame.Columns * _grid.Width &&
+            args.Position.Y >= _origin.Y && args.Position.Y < _origin.Y + Frame.Rows.Length * _grid.Height &&
             _link != null && Hyperlink(point) is { } target)
         {
             args.Handled = true;
@@ -152,8 +152,8 @@ public sealed partial class TerminalNode
     {
         if (_view == null || Frame.Columns == 0)
             return;
-        _wheelY += args.DeltaY / _height;
-        _wheelX += args.DeltaX / _width;
+        _wheelY += args.DeltaY / _grid.Height;
+        _wheelX += args.DeltaX / _grid.Width;
         int vertical = Math.Clamp((int)_wheelY, -32, 32);
         int horizontal = Math.Clamp((int)_wheelX, -32, 32);
         _wheelY %= 1;

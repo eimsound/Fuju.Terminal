@@ -157,15 +157,15 @@ public sealed partial class TerminalNode
     {
         protected override void PaintContent(PaintContext context)
         {
-            float sx = owner._width / owner._cellWidth, sy = owner._height / owner._cellHeight;
+            float sx = owner._grid.Width / owner._cellWidth, sy = owner._grid.Height / owner._cellHeight;
             foreach (ref readonly var p in owner._placements.AsSpan(0, owner._placementCount))
             {
                 if (p.Layer != layer || !owner._textures.TryGetValue(p.ImageId, out var texture))
                     continue;
                 // Virtual placements already describe a cropped run of U+10EEEE cells.
                 var source = new Rect(p.SourceX, p.SourceY, p.SourceWidth, p.SourceHeight);
-                var bounds = new Rect(p.Column * owner._width + p.OffsetX * sx,
-                    p.Row * owner._height + p.OffsetY * sy, p.Width * sx, p.Height * sy);
+                var bounds = new Rect(p.Column * owner._grid.Width + p.OffsetX * sx,
+                    p.Row * owner._grid.Height + p.OffsetY * sy, p.Width * sx, p.Height * sy);
                 context.DrawImage(texture.Bitmap, source, bounds, default, Color.White);
             }
         }

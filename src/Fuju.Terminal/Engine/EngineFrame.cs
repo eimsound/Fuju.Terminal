@@ -31,6 +31,7 @@ internal sealed class EngineRow
     private EngineCell[] _cells = [];
     private uint[] _scalars = [];
     internal ReadOnlySpan<EngineCell> Cells => _cells;
+    internal ReadOnlySpan<uint> Scalars => _scalars;
     internal bool Wrap { get; private set; }
     internal bool Continuation { get; private set; }
     internal int Prompt { get; private set; }

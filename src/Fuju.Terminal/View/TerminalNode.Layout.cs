@@ -7,11 +7,7 @@ public sealed partial class TerminalNode
 {
     private readonly RowPlane _backgrounds, _text;
     private readonly Overlay _overlay;
-    private readonly GlyphBuffer _buffer = new();
-    private readonly FontId[] _faces = new FontId[4];
-    private InheritedFont _font;
     private (int Columns, int Rows, int CellWidth, int CellHeight)? _measured;
-    private float _width = 8, _height = 16, _baseline, _scale = 1;
     private bool _unboundedWidth, _unboundedHeight;
     private Point _origin;
     private Size _viewport;
@@ -23,39 +19,23 @@ public sealed partial class TerminalNode
 
     /// <inheritdoc/>
     protected override TextLine GetFirstLine() =>
-        new(_origin.Y + _baseline, _origin.Y + _height / 2);
+        new(_origin.Y + _grid.Baseline, _origin.Y + _grid.Height / 2);
 
     /// <inheritdoc/>
     protected override Size MeasureContent(LayoutPass pass, in Constraints constraints, in Edges padding)
     {
-        var grid = pass.Grid;
-        var system = pass.TextSystem;
-        var previousFont = _font;
-        var previousLayout = (_viewport, _origin, _scale, _baseline);
+        var previousLayout = (_viewport, _origin, _grid.Scale, _grid.Baseline);
         _unboundedWidth = !constraints.HasBoundedWidth;
         _unboundedHeight = !constraints.HasBoundedHeight;
-        float previousWidth = _width, previousHeight = _height;
-        _scale = grid.Scale;
         _origin = new(padding.Left, padding.Top);
-        _font = ResolveInheritedFont(system);
-        _faces[0] = _font.Font;
-        _faces[1] = _font.FontWith(system, 700, _font.IsItalic);
-        _faces[2] = _font.FontWith(system, _font.Weight, true);
-        _faces[3] = _font.FontWith(system, 700, true);
-        Shape(system, "M", 0);
-        var metrics = system.GetFontMetrics(_font.Font, _font.Size);
-        float natural = metrics.Ascent + metrics.Descent;
-        _width = Math.Max(1 / _scale, grid.Round(_buffer.RunWidths[0] + _font.LetterSpacing));
-        _height = Math.Max(1 / _scale, grid.Round(Math.Max(natural,
-            float.IsNaN(_font.LineHeight) ? natural + metrics.LineGap : _font.LineHeight)));
-        _baseline = grid.Round((_height - natural) / 2 + metrics.Ascent);
+        bool reflow = _grid.Measure(pass, ResolveInheritedFont(pass.TextSystem));
         _viewport = constraints.Constrain(new Size(
-            constraints.HasBoundedWidth ? constraints.MaxWidth : Session.Columns * _width,
-            constraints.HasBoundedHeight ? constraints.MaxHeight : Session.Rows * _height));
+            constraints.HasBoundedWidth ? constraints.MaxWidth : Session.Columns * _grid.Width,
+            constraints.HasBoundedHeight ? constraints.MaxHeight : Session.Rows * _grid.Height));
 
-        int columns = Math.Clamp((int)MathF.Floor(_viewport.Width / _width + 0.001f), 1, 32767);
-        int rows = Math.Clamp((int)MathF.Floor(_viewport.Height / _height + 0.001f), 1, Math.Min(32767, 1_000_000 / columns));
-        int cellWidth = (int)MathF.Round(_width * _scale), cellHeight = (int)MathF.Round(_height * _scale);
+        int columns = Math.Clamp((int)MathF.Floor(_viewport.Width / _grid.Width + 0.001f), 1, 32767);
+        int rows = Math.Clamp((int)MathF.Floor(_viewport.Height / _grid.Height + 0.001f), 1, Math.Min(32767, 1_000_000 / columns));
+        int cellWidth = (int)MathF.Round(_grid.Width * _grid.Scale), cellHeight = (int)MathF.Round(_grid.Height * _grid.Scale);
         var measured = (columns, rows, cellWidth, cellHeight);
         if (_view != null && _viewport.Width > 0 && _viewport.Height > 0 && _measured != measured)
         {
@@ -63,14 +43,10 @@ public sealed partial class TerminalNode
             Observe(_view.SetSizeAsync(columns, rows, cellWidth, cellHeight));
         }
 
-        bool reflow = _font.Font != previousFont.Font || _font.Size != previousFont.Size ||
-            _font.Weight != previousFont.Weight || _font.IsItalic != previousFont.IsItalic ||
-            !Equals(_font.Features, previousFont.Features) || _font.Language != previousFont.Language ||
-            previousWidth != _width || previousHeight != _height;
-        bool repaint = reflow || previousLayout != (_viewport, _origin, _scale, _baseline);
+        bool repaint = reflow || previousLayout != (_viewport, _origin, _grid.Scale, _grid.Baseline);
         if (reflow && _composition.Length != 0)
         {
-            Shape(system, _composition, 0, _preedit);
+            _grid.Shape(pass.TextSystem, _composition, 0, _preedit);
             MeasurePreedit();
         }
         foreach (Node child in Children)
@@ -83,14 +59,6 @@ public sealed partial class TerminalNode
                 child.InvalidatePaint();
         }
         return _viewport;
-    }
-
-    private void Shape(ITextSystem system, ReadOnlySpan<char> text, int face, GlyphBuffer? buffer = null)
-    {
-        buffer ??= _buffer;
-        buffer.Clear();
-        system.ShapeRun(text, new ShapingRun(0, text.Length, _faces[face], _font.Size, 0,
-            _font.Language, _font.Features ?? FontFeatures.NoLigatures), buffer);
     }
 
     /// <inheritdoc/>
@@ -156,6 +124,9 @@ public sealed partial class TerminalNode
                     child.InvalidatePaint();
         _cellWidth = _view.CellWidth;
         _cellHeight = _view.CellHeight;
+        _grid.PaletteOverrides = frame.PaletteOverrides;
+        _grid.Foreground = frame.ForegroundOverride ? frame.Foreground : null;
+        _grid.Background = frame.BackgroundOverride ? frame.Background : null;
         _backgrounds.SetCount(frame.Rows.Length);
         _text.SetCount(frame.Rows.Length);
         if (previous != (frame.Foreground, frame.Background, frame.ForegroundOverride, frame.BackgroundOverride, frame.PaletteOverrides))
@@ -200,18 +171,18 @@ public sealed partial class TerminalNode
         {
             foreach (RowNode child in Children)
                 child.Dirty();
-            if (Children.Length > 0 && Children[0].Bounds.Height != owner._height)
+            if (Children.Length > 0 && Children[0].Bounds.Height != owner._grid.Height)
                 InvalidateLayout();
         }
 
         protected override Size MeasureContent(LayoutPass pass, in Constraints constraints, in Edges padding)
         {
-            var row = Constraints.Tight(new Size(constraints.MaxWidth, owner._height));
+            var row = Constraints.Tight(new Size(constraints.MaxWidth, owner._grid.Height));
             int y = 0;
             foreach (var child in Children)
             {
                 child.Measure(pass, row);
-                child.SetPosition(new(0, y++ * owner._height));
+                child.SetPosition(new(0, y++ * owner._grid.Height));
             }
             return constraints.Max;
         }

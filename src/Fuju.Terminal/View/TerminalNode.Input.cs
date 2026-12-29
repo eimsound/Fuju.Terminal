@@ -226,7 +226,7 @@ public sealed partial class TerminalNode : ITextInputTarget
         _view?.Frame.Cursor.Password == true ? TextInputPurpose.Password : TextInputPurpose.MultilineText;
 
     Rect ITextInputTarget.CaretBounds => _composition.Length == 0 ? CursorCell.Offset(_origin.X, _origin.Y) :
-        new(_origin.X + PreeditLeft + _imeX, _origin.Y + CursorCell.Y, _width, _height);
+        new(_origin.X + PreeditLeft + _imeX, _origin.Y + CursorCell.Y, _grid.Width, _grid.Height);
 
     void ITextInputTarget.OnTextInput(ReadOnlySpan<char> text)
     {
@@ -263,7 +263,7 @@ public sealed partial class TerminalNode : ITextInputTarget
         {
             _composition = text.ToString().Replace("\U0010EEEE", "  ", StringComparison.Ordinal);
             if (_composition.Length != 0)
-                Shape(WindowHost.TextSystem, _composition, 0, _preedit);
+                _grid.Shape(WindowHost.TextSystem, _composition, 0, _preedit);
         }
         text = _composition;
         int start = Math.Clamp(selectionStart, 0, text.Length);
@@ -286,8 +286,8 @@ public sealed partial class TerminalNode : ITextInputTarget
     {
         if (text.IsEmpty)
             return 0;
-        Shape(WindowHost!.TextSystem, text, 0);
-        return _buffer.RunWidths[0];
+        _grid.Shape(WindowHost!.TextSystem, text, 0);
+        return _grid.Buffer.RunWidths[0];
     }
 
     void ITextInputTarget.OnCompositionEnd()

@@ -105,16 +105,16 @@ public sealed partial class TerminalNode
             if ((uint)y >= frame.Rows.Length)
                 return false;
             var row = frame.Rows[y];
-            _scratch.Clear();
+            _grid.Scratch.Clear();
             for (int x = 0; x < frame.Columns; x++)
-                _scratch.Append(row, x);
+                _grid.Scratch.Append(row, x);
 
-            for (int i = 0; i < _scratch.Length; i++)
+            for (int i = 0; i < _grid.Scratch.Length; i++)
             {
-                var end = new TerminalPoint(_scratch.Column(i), nextRow);
+                var end = new TerminalPoint(_grid.Scratch.Column(i), nextRow);
                 positions[next] = end;
                 next = (next + 1) % text.Length;
-                char ch = _scratch.Text[i];
+                char ch = _grid.Scratch.Text[i];
                 while (matched > 0 && !Equal(ch, text[matched]))
                     matched = prefix[matched - 1];
                 if (Equal(ch, text[matched]))

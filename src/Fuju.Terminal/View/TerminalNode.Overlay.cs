@@ -123,7 +123,7 @@ public sealed partial class TerminalNode : IAnimator
             int x = Math.Max(0, cursor.X - (cursor.WideTail ? 1 : 0));
             bool wide = (uint)cursor.Y < Frame.Rows.Length && (uint)x < Frame.Columns &&
                 Frame.Rows[cursor.Y].Cells[x].Width == EngineWidth.Wide;
-            return new Rect(x * _width, cursor.Y * _height, wide ? 2 * _width : _width, _height);
+            return new Rect(x * _grid.Width, cursor.Y * _grid.Height, wide ? 2 * _grid.Width : _grid.Width, _grid.Height);
         }
     }
 
@@ -137,15 +137,15 @@ public sealed partial class TerminalNode : IAnimator
             Highlight(context, owner.Selection, context.Theme.Get(TerminalTheme.Selection).WithAlpha(0.4f));
             var cursor = owner.Frame.Cursor;
             var cell = owner.CursorCell;
-            float pixel = 1 / owner._scale;
+            float pixel = 1 / owner._grid.Scale;
             var color = !owner.Frame.CursorOverride || context.Theme.Variant == Theming.ThemeVariant.HighContrast
                 ? context.Theme.Get(TerminalTheme.Cursor) : Color.Argb(cursor.Color);
             if (owner.ScrollOffset == 0 && owner._composition.Length > 0)
             {
                 float width = owner._preedit.RunWidths[0], x = owner.PreeditLeft;
-                context.FillRect(new Rect(x, cell.Y, width, cell.Height), owner.DefaultColor(context, true));
-                context.DrawGlyphs(owner._preedit.Glyphs, new Point(x, cell.Y + owner._baseline),
-                    owner._font.Size, owner.DefaultColor(context, false));
+                context.FillRect(new Rect(x, cell.Y, width, cell.Height), owner._grid.DefaultColor(context, true));
+                context.DrawGlyphs(owner._preedit.Glyphs, new Point(x, cell.Y + owner._grid.Baseline),
+                    owner._grid.Font.Size, owner._grid.DefaultColor(context, false));
                 context.FillRect(new Rect(x, cell.Bottom - pixel, width, pixel), color);
                 context.FillRect(new Rect(x + owner._imeX, cell.Y, Math.Max(pixel, owner._imeWidth), cell.Height),
                     color.WithAlpha(0.5f));
@@ -196,7 +196,7 @@ public sealed partial class TerminalNode : IAnimator
                 var cells = frame.Rows[y].Cells;
                 if (left > 0 && left < cells.Length && cells[left].Width == EngineWidth.SpacerTail) left--;
                 if (right >= 0 && right + 1 < cells.Length && cells[right].Width == EngineWidth.Wide) right++;
-                context.FillRect(new Rect(left * owner._width, y * owner._height, (right - left + 1) * owner._width, owner._height), tint);
+                context.FillRect(new Rect(left * owner._grid.Width, y * owner._grid.Height, (right - left + 1) * owner._grid.Width, owner._grid.Height), tint);
             }
         }
     }
