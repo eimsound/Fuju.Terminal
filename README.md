@@ -54,6 +54,38 @@ Await each feed before reusing its buffer. Await sends for backpressure too. Can
 processed. The default history budgets are 10,000 rows and 64 MiB. The engine evicts whole pages, so the
 retained row count can exceed the row budget.
 
+### Display output row by row
+
+A session keeps one screen. To show output as separate lines that your application keeps, filters or drops,
+lay out each line with `TerminalRow.FromOutput` and show it with `Rows`. A row view draws cells as a terminal
+view does: the same font and cell size, wide characters across two columns, colours, styles, and box-drawing and
+block characters. `FromOutput` gives a line its own terminal screen, so widths, tab stops, colours and styles follow
+the terminal's rules. Other control sequences act on that screen only. A line feed also returns to the first column.
+
+Put the row views in a `List` inside `.SelectionArea()` to scroll the lines and to select and copy across them.
+Give each line one view: the view lays out the line again when the number of columns that fit its width changes,
+and copies the line's rows without line breaks where the text ran onto the next row.
+
+```csharp
+public sealed record OutputLine(long Id, string Text);
+
+public sealed class OutputLines(StateList<OutputLine> lines) : Component
+{
+    protected override Node Build() =>
+        List(() => lines, line => line.Id,
+                line => Rows(columns => TerminalRow.FromOutput(line.Text, columns)))
+            .Grow()
+            .SelectionArea()
+            .AccessibleName("Output");
+}
+```
+
+The view's copy matches a terminal's: blanks at the end of a line and blank lines at the end are dropped, and
+a wide character is copied once. `TerminalRow.Join(rows)` gives the same text. A row view has no scrolling, cursor or
+selection of its own, and draws blinking text steadily. `FromOutput` is safe to call from any thread and reuses one
+engine screen per thread. Build rows of your own with `TerminalRowBuilder` and `TerminalAttributes`;
+`TerminalColor.Palette(n)` follows the theme's ANSI colours for entries 0 to 15.
+
 ### Run a local shell
 
 All sessions require the native terminal engine. Local process support also requires a Unix pseudoterminal
