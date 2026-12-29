@@ -69,32 +69,45 @@ and copies the line's rows without line breaks where the text ran onto the next 
 ```csharp
 public sealed record OutputLine(long Id, string Text);
 
-public sealed class OutputLines(StateList<OutputLine> lines, string query) : Component
+public sealed class OutputLines(StateList<OutputLine> lines, string query, (long Line, int Match) current) : Component
 {
     protected override Node Build() =>
         List(() => lines, line => line.Id,
-                line => Rows(columns => Mark(TerminalRow.FromOutput(line.Text, columns), query)))
+                line => Rows(columns => Mark(TerminalRow.FromOutput(line.Text, columns), query,
+                    line.Id == current.Line ? current.Match : -1)))
             .Grow()
             .SelectionArea()
             .AccessibleName("Output");
 
-    // Search matches are found in the copied text of the rows shown, and drawn inverted.
-    private static TerminalRow[] Mark(TerminalRow[] rows, string query)
+    // Search matches are found in the copied text of the rows shown. One call draws them all inverted;
+    // a second call draws the current match in yellow.
+    private static TerminalRow[] Mark(TerminalRow[] rows, string query, int current)
     {
         if (query.Length == 0)
             return rows;
         string text = TerminalRow.Join(rows);
+        var matches = new List<(int Start, int Length)>();
         for (int at = text.IndexOf(query, StringComparison.OrdinalIgnoreCase); at >= 0;
             at = text.IndexOf(query, at + query.Length, StringComparison.OrdinalIgnoreCase))
-            rows = TerminalRow.WithAttributes(rows, at, query.Length,
-                static a => a with { Style = a.Style ^ TerminalTextStyle.Inverse });
+            matches.Add((at, query.Length));
+        rows = TerminalRow.WithAttributes(rows, CollectionsMarshal.AsSpan(matches),
+            static a => a with { Style = a.Style ^ TerminalTextStyle.Inverse });
+        if (current >= 0 && current < matches.Count)
+            rows = TerminalRow.WithAttributes(rows, matches[current].Start, matches[current].Length,
+                static a => a with
+                {
+                    Foreground = TerminalColor.Palette(0),
+                    Background = TerminalColor.Palette(3),
+                    Style = a.Style & ~TerminalTextStyle.Inverse
+                });
         return rows;
     }
 }
 ```
 
-`TerminalRow.WithAttributes` changes the cells that a range of `TerminalRow.Join(rows)` comes from, so find
-matches in the text of the rows you show. To filter lines, keep each line's text from one fixed width, such as
+`TerminalRow.WithAttributes` changes the cells that ranges of `TerminalRow.Join(rows)` come from, so find
+matches in the text of the rows you show. Pass all of a line's matches to one call: it reads the text once, while
+one call per match reads it again for each. To filter lines, keep each line's text from one fixed width, such as
 `TerminalRow.Join(TerminalRow.FromOutput(text, 256))`, computed once per line. Very wide layouts cost much more:
 each row holds every column.
 
