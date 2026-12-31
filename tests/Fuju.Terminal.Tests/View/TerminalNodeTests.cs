@@ -72,11 +72,11 @@ public sealed class TerminalNodeTests
         using var ui = UITest.Mount(() => TerminalUI.Terminal(session), new TestOptions { PaintsIntoSink = true });
         ui.SetThemeMode(ThemeMode.HighContrast);
         var node = ui.Find<TerminalNode>();
-        string text = ui.Sink.Describe(node.Children[3]);
+        string text = ui.Sink.Describe(node.Children[4]);
         StringAssert.Contains(text, "color=rgba(1,1,1,1)");
         StringAssert.Contains(text, "color=rgba(0.125,0.125,0.125,1)");
         StringAssert.Contains(ui.Sink.Describe(node.Children[1]), "bg=rgba(0.125,0.125,0.125,1)");
-        StringAssert.Contains(ui.Sink.Describe(node.Children[5]), "border=rgba(1,1,1,1)");
+        StringAssert.Contains(ui.Sink.Describe(node.Children[6]), "border=rgba(1,1,1,1)");
         Assert.IsFalse(ui.Sink.Describe(node).Contains("rgba(1,0,0,1)", StringComparison.Ordinal));
         ui.Audit();
     }
@@ -89,7 +89,7 @@ public sealed class TerminalNodeTests
         await session.FeedAsync("\e[4:4m" + new string(' ', 4096));
         using var ui = UITest.Mount(() => TerminalUI.Terminal(session), new Size(300, 60),
             new TestOptions { PaintsIntoSink = true });
-        var row = ui.Find<TerminalNode>().Children[3].Children[0];
+        var row = ui.Find<TerminalNode>().Children[4].Children[0];
         int Quads() => ui.Sink.Describe(row).AsSpan().Count("FillQuad".AsSpan());
 
         Assert.AreEqual(100, Quads());
@@ -106,7 +106,7 @@ public sealed class TerminalNodeTests
         var fonts = new TestTextSystem { Runs = [] };
         using var ui = UITest.Mount(() => TerminalUI.Terminal(session).Direction(LayoutDirection.RightToLeft),
             new TestOptions { TextSystem = fonts, PaintsIntoSink = true });
-        var plane = ui.Find<TerminalNode>().Children[3];
+        var plane = ui.Find<TerminalNode>().Children[4];
         StringAssert.Contains(ui.Sink.Describe(plane.Children[0]), "glyphs=2");
         string row = ui.Sink.Describe(plane.Children[1]);
         StringAssert.Contains(row, "glyphs=2 color=rgba(1,0,0,1)");
@@ -138,7 +138,7 @@ public sealed class TerminalNodeTests
             "\e_Ga=f,f=32,i=2,s=1,v=1,z=40,q=2;AAD//w==\e\\" +
             "\e_Ga=a,i=2,r=1,z=30,q=2\e\\\e_Ga=a,i=2,s=3,q=2\e\\");
         using var ui = UITest.Mount(() => TerminalUI.Terminal(session), new TestOptions { PaintsIntoSink = true });
-        var images = ui.Find<TerminalNode>().Children[4];
+        var images = ui.Find<TerminalNode>().Children[5];
         string initial = ui.Sink.Describe(images);
         StringAssert.Contains(initial, "DrawImage");
         ui.AdvanceTime(TimeSpan.FromMilliseconds(20));
@@ -301,16 +301,30 @@ public sealed class TerminalNodeTests
         ui.Audit();
 
         var planes = ui.Find<TerminalNode>().Children.ToArray();
-        Assert.HasCount(6, planes);
-        foreach (int i in new[] { 0, 2, 4 })
+        Assert.HasCount(7, planes);
+        foreach (int i in new[] { 0, 2, 5 })
             StringAssert.Contains(ui.Sink.Describe(planes[i]), "DrawImage");
         Assert.AreEqual(1, Count(ui.Sink.Describe(planes[1]), "FillQuad"));
-        string text = ui.Sink.Describe(planes[3]);
+        string text = ui.Sink.Describe(planes[4]);
         Assert.AreEqual(1, Count(text, "DrawGlyphs"));
         StringAssert.Contains(text, "glyphs=5");
-        StringAssert.Contains(text, "DrawPath");
+        StringAssert.Contains(ui.Sink.Describe(planes[3]), "DrawPath");
 
         static int Count(string source, string command) => source.AsSpan().Count(command.AsSpan());
+    }
+
+    [TestMethod]
+    public async Task APictureInPlaceholderCellsIsDrawnWhole()
+    {
+        await using var session = new TerminalSession(FixedGrid());
+        await session.FeedAsync($"\e_Ga=T,U=1,f=32,i=3,s=16,v=48,c=2,r=3,q=2;{Convert.ToBase64String(new byte[16 * 48 * 4])}\e\\\e[38;5;3m" +
+            "\U0010eeee\u0305\u0305\U0010eeee\u0305\u030d\r\n\U0010eeee\u030d\u0305\U0010eeee\u030d\u030d\r\n" +
+            "\U0010eeee\u030e\u0305\U0010eeee\u030e\u030d");
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session).FontSize(13.3f).LineHeight(17.3f),
+            new TestOptions { PaintsIntoSink = true });
+        string images = ui.Sink.Describe(ui.Find<TerminalNode>().Children[2]) + ui.Sink.Describe(ui.Find<TerminalNode>().Children[5]);
+        Assert.AreEqual(1, images.AsSpan().Count("DrawImage"), images);
+        StringAssert.Contains(images, "51.9");
     }
 
     [TestMethod]
@@ -422,6 +436,20 @@ public sealed class TerminalNodeTests
     }
 
     [TestMethod]
+    public async Task ProgramsLearnTheCellSizeOfTheScreenTheWindowMovesTo()
+    {
+        var connection = new Connection();
+        await using var session = new TerminalSession(connection, new() { AllowQueries = true });
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session).FontSize(13).LineHeight(17.7f), new Size(168, 88));
+        ui.Await(session.FeedAsync("\e[16t"));
+        ui.Window.Resize(new Size(168, 88), 2);
+        ui.RunUntilIdle();
+        ui.Await(session.FeedAsync("\e[16t"));
+        ui.Await(session.SendTextAsync("!"));
+        Assert.AreEqual("\e[6;18;6t\e[6;35;13t!", connection.Input);
+    }
+
+    [TestMethod]
     public async Task HostReservationsPrecedeShortcutsAndOnlyCommittedInputReachesTheProgram()
     {
         var connection = new Connection();
@@ -487,8 +515,8 @@ public sealed class TerminalNodeTests
         var light = ui.FindByTestId<TerminalNode>("light");
         ui.SetThemeMode(ThemeMode.Light);
         Assert.AreEqual(Color.Hex(0x282A36), dark.EffectiveTheme.Get(TerminalTheme.Background));
-        StringAssert.Contains(ui.Sink.Describe(dark.Children[3]), "color=rgba(1,1,1,1)");
-        StringAssert.Contains(ui.Sink.Describe(light.Children[3]), "color=rgba(0.424,0.435,0.522,1)");
+        StringAssert.Contains(ui.Sink.Describe(dark.Children[4]), "color=rgba(1,1,1,1)");
+        StringAssert.Contains(ui.Sink.Describe(light.Children[4]), "color=rgba(0.424,0.435,0.522,1)");
 
         ui.SetThemeMode(ThemeMode.HighContrast);
         Assert.AreSame(ui.Theme, dark.EffectiveTheme);
@@ -507,7 +535,7 @@ public sealed class TerminalNodeTests
         using var ui = UITest.Mount(() => TerminalUI.Terminal(session)
             .Theme(t => t.With(b => b.Set(TerminalTheme.Ansi(1), Color.White))),
             new TestOptions { PaintsIntoSink = true });
-        var text = ui.Sink.Describe(ui.Find<TerminalNode>().Children[3]);
+        var text = ui.Sink.Describe(ui.Find<TerminalNode>().Children[4]);
         StringAssert.Contains(text, "color=rgba(1,1,1,1)");
         StringAssert.Contains(text, "color=rgba(0.8,0.4,0.4,1)");
     }

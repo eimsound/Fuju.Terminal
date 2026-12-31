@@ -128,16 +128,9 @@ public sealed class TerminalRowsTests
                 !line.StartsWith("Node ", StringComparison.Ordinal) && !line.StartsWith("PushClip", StringComparison.Ordinal) &&
                 !line.StartsWith("PopClip", StringComparison.Ordinal));
 
-        Assert.AreEqual(rows.Length, view.Children.Length);
-        int glyphs = 0;
-        for (int y = 0; y < rows.Length; y++)
-        {
-            string[] expected = [.. Operations(ui.Sink.Describe(terminal.Children[1].Children[y])),
-                .. Operations(ui.Sink.Describe(terminal.Children[3].Children[y]))];
-            CollectionAssert.AreEqual(expected, Operations(ui.Sink.Describe(view.Children[y])).ToArray(), $"row {y}");
-            glyphs += expected.Count(line => line.StartsWith("DrawGlyphs", StringComparison.Ordinal));
-        }
-        Assert.IsTrue(glyphs > 8);
+        string[] expected = [.. new[] { 1, 3, 4 }.SelectMany(i => Operations(ui.Sink.Describe(terminal.Children[i])))];
+        CollectionAssert.AreEqual(expected, Operations(ui.Sink.Describe(view)).ToArray());
+        Assert.IsTrue(expected.Count(line => line.StartsWith("DrawGlyphs", StringComparison.Ordinal)) > 8);
         StringAssert.Contains(ui.Sink.Describe(view), "color=rgba(1,1,1,1)");
 
         // Assistive technologies read hidden text as blanks, as in the terminal view.

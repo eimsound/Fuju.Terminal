@@ -59,7 +59,9 @@ public sealed partial class TerminalNode
         var sorted = _placements.AsSpan(0, images.Length);
         images.CopyTo(sorted);
         sorted.Sort(static (a, b) => a.Z != b.Z ? a.Z.CompareTo(b.Z) :
-            a.ImageId != b.ImageId ? a.ImageId.CompareTo(b.ImageId) : a.PlacementId.CompareTo(b.PlacementId));
+            a.ImageId != b.ImageId ? a.ImageId.CompareTo(b.ImageId) :
+            a.PlacementId != b.PlacementId ? a.PlacementId.CompareTo(b.PlacementId) :
+            a.Column != b.Column ? a.Column.CompareTo(b.Column) : a.Row.CompareTo(b.Row));
 
         foreach (var texture in _textures.Values)
             texture.Visible = false;
@@ -158,16 +160,33 @@ public sealed partial class TerminalNode
         protected override void PaintContent(PaintContext context)
         {
             float sx = owner._grid.Width / owner._cellWidth, sy = owner._grid.Height / owner._cellHeight;
-            foreach (ref readonly var p in owner._placements.AsSpan(0, owner._placementCount))
+            var placements = owner._placements.AsSpan(0, owner._placementCount);
+            for (int i = 0; i < placements.Length;)
             {
+                ref readonly var p = ref placements[i++];
                 if (p.Layer != layer || !owner._textures.TryGetValue(p.ImageId, out var texture))
                     continue;
-                // Virtual placements already describe a cropped run of U+10EEEE cells.
-                var source = new Rect(p.SourceX, p.SourceY, p.SourceWidth, p.SourceHeight);
-                var bounds = new Rect(p.Column * owner._grid.Width + p.OffsetX * sx,
-                    p.Row * owner._grid.Height + p.OffsetY * sy, p.Width * sx, p.Height * sy);
+                // Virtual placements already describe a cropped run of U+10EEEE cells. Runs that show one part of
+                // the picture below another are drawn as one, so that no line shows where they meet.
+                int last = i - 1;
+                while (i < placements.Length && ContinuesBelow(placements[last], placements[i]))
+                    last = i++;
+                ref readonly var end = ref placements[last];
+                float top = p.Row * owner._grid.Height + p.OffsetY * sy;
+                var source = new Rect(p.SourceX, p.SourceY, p.SourceWidth, end.SourceY + end.SourceHeight - p.SourceY);
+                var bounds = new Rect(p.Column * owner._grid.Width + p.OffsetX * sx, top, p.Width * sx,
+                    end.Row * owner._grid.Height + (end.OffsetY + end.Height) * sy - top);
                 context.DrawImage(texture.Bitmap, source, bounds, default, Color.White);
             }
         }
+
+        private bool ContinuesBelow(in EnginePlacement above, in EnginePlacement below) =>
+            above.Kind == EngineImageKind.Virtual && below.Kind == above.Kind && above.Layer == below.Layer &&
+            above.Z == below.Z && above.ImageId == below.ImageId && above.PlacementId == below.PlacementId &&
+            above.Column == below.Column && above.OffsetX == below.OffsetX && above.Width == below.Width &&
+            above.SourceX == below.SourceX && above.SourceWidth == below.SourceWidth &&
+            above.Row * owner._cellHeight + above.OffsetY + above.Height == below.Row * owner._cellHeight + below.OffsetY &&
+            // The engine gives each run whole pixels of the picture.
+            Math.Abs((long)above.SourceY + above.SourceHeight - below.SourceY) <= 1;
     }
 }

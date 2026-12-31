@@ -12,9 +12,12 @@ internal sealed class CellGrid
     internal readonly FontId[] Faces = new FontId[4];
     // One scratch buffer serves all shaping runs.
     internal readonly CellText Scratch = new();
-    internal readonly TerminalSymbols Symbols = new();
     internal InheritedFont Font;
-    internal float Width = 8, Height = 16, Baseline, Scale = 1;
+    internal float Width = 8, Height = 16, Baseline;
+    // Device pixels per logical pixel, set when the view paints: a window that only changes it lays nothing out.
+    internal float Scale = 1;
+
+    private const float MinCell = 0.1f; // A cell always has a size to divide by.
 
     // Colours the program set on the engine: palette entries, default foreground and background.
     internal uint PaletteOverrides;
@@ -23,11 +26,9 @@ internal sealed class CellGrid
     // Returns whether the cell size or the font changed, which invalidates shaped rows.
     internal bool Measure(LayoutPass pass, InheritedFont font)
     {
-        var grid = pass.Grid;
         var system = pass.TextSystem;
         var previous = Font;
         float previousWidth = Width, previousHeight = Height;
-        Scale = grid.Scale;
         Font = font;
         Faces[0] = Font.Font;
         Faces[1] = Font.FontWith(system, 700, Font.IsItalic);
@@ -36,10 +37,10 @@ internal sealed class CellGrid
         Shape(system, "M", 0);
         var metrics = system.GetFontMetrics(Font.Font, Font.Size);
         float natural = metrics.Ascent + metrics.Descent;
-        Width = Math.Max(1 / Scale, grid.Round(Buffer.RunWidths[0] + Font.LetterSpacing));
-        Height = Math.Max(1 / Scale, grid.Round(Math.Max(natural,
-            float.IsNaN(Font.LineHeight) ? natural + metrics.LineGap : Font.LineHeight)));
-        Baseline = grid.Round((Height - natural) / 2 + metrics.Ascent);
+        Width = Math.Max(MinCell, Buffer.RunWidths[0] + Font.LetterSpacing);
+        Height = Math.Max(MinCell, Math.Max(natural,
+            float.IsNaN(Font.LineHeight) ? natural + metrics.LineGap : Font.LineHeight));
+        Baseline = (Height - natural) / 2 + metrics.Ascent;
         return Font.Font != previous.Font || Font.Size != previous.Size ||
             Font.Weight != previous.Weight || Font.IsItalic != previous.IsItalic ||
             !Equals(Font.Features, previous.Features) || Font.Language != previous.Language ||
@@ -77,13 +78,19 @@ internal sealed class CellGrid
             ? Resolve(context, cell.Background, cell.BackgroundIndex, DefaultColor(context, true))
             : Resolve(context, cell.Foreground, cell.ForegroundIndex, DefaultColor(context, false));
 
+    internal Color InkColor(PaintContext context, in EngineCell cell)
+    {
+        var color = CellColor(context, cell, false);
+        return (cell.Style & EngineStyle.Faint) != 0 ? color.WithAlpha(color.A * 0.5f) : color;
+    }
+
     internal void Decorate(PaintContext context, in EngineCell cell, int column, int columns, Color color, float limit)
     {
         float left = column * Width;
         float width = Math.Min(columns * Width, limit - left);
         if (width <= 0)
             return;
-        float thickness = Math.Max(1, MathF.Round(Scale)) / Scale;
+        float thickness = Math.Max(1, 1 / Scale);
         if ((cell.Style & EngineStyle.Overline) != 0)
             context.FillRect(new Rect(left, 0, width, thickness), color);
         if ((cell.Style & EngineStyle.Strikethrough) != 0)
@@ -162,23 +169,6 @@ internal sealed class CellLine
     private ShapedGlyph[] _glyphs = [];
     private int _count;
 
-    internal void PaintBackground(CellGrid grid, PaintContext context, ReadOnlySpan<EngineCell> cells)
-    {
-        for (int x = 0; x < cells.Length;)
-        {
-            ref readonly var cell = ref cells[x];
-            int start = x++;
-            if (cell.Background == 0 && (cell.Style & EngineStyle.Inverse) == 0)
-                continue;
-
-            Color color = grid.CellColor(context, cell, true);
-            while (x < cells.Length && (cells[x].Background != 0 || (cells[x].Style & EngineStyle.Inverse) != 0)
-                && grid.CellColor(context, cells[x], true) == color)
-                x++;
-            context.FillRect(new Rect(start * grid.Width, 0, (x - start) * grid.Width, grid.Height), color);
-        }
-    }
-
     internal void Shape(CellGrid grid, ITextSystem system, ReadOnlySpan<EngineCell> cells, ReadOnlySpan<uint> scalars)
     {
         _count = 0;
@@ -230,36 +220,44 @@ internal sealed class CellLine
         {
             int start = x++;
             ref readonly var cell = ref cells[start];
-            if (cell.IsImagePlaceholder || (cell.Style & EngineStyle.Invisible) != 0)
+            if (!IsShown(cell) || TerminalSymbols.Contains(cell.Scalar))
                 continue;
-            Color color = grid.CellColor(context, cell, false);
-            if ((cell.Style & EngineStyle.Faint) != 0)
-                color = color.WithAlpha(color.A * 0.5f);
-            bool visible = lit || (cell.Style & EngineStyle.Blink) == 0;
-            if (TerminalSymbols.Contains(cell.Scalar))
-            {
-                if (visible)
-                    grid.Symbols.Paint(context, cell.Scalar, start * grid.Width, grid.Width, grid.Height, color);
-            }
-            else
-            {
-                while (x < cells.Length && SameInk(cell, cells[x]))
-                    x++;
-                int first = g;
-                while (g < _count && _glyphs[g].Cluster < x)
-                    g++;
-                if (visible && g != first)
-                    context.DrawGlyphs(_glyphs.AsSpan(first, g - first), new Point(0, grid.Baseline), grid.Font.Size, color);
-            }
-            if (visible)
-                grid.Decorate(context, cell, start, x - start, color, limit);
+            while (x < cells.Length && SameInk(cell, cells[x]))
+                x++;
+            int first = g;
+            while (g < _count && _glyphs[g].Cluster < x)
+                g++;
+            if (IsLit(cell) && g != first)
+                context.DrawGlyphs(_glyphs.AsSpan(first, g - first), new Point(0, grid.Baseline), grid.Font.Size,
+                    grid.InkColor(context, cell));
         }
+
+        // A decoration is one line under all cells that share it, whatever is drawn in them.
+        for (int x = 0; x < cells.Length;)
+        {
+            int start = x++;
+            ref readonly var cell = ref cells[start];
+            if (!IsShown(cell) || (cell.Underline == EngineUnderline.None && (cell.Style & Lines) == 0))
+                continue;
+            while (x < cells.Length && IsShown(cells[x]) && SameColor(cell, cells[x]) &&
+                ((cell.Style ^ cells[x].Style) & (Lines | EngineStyle.Faint | EngineStyle.Blink)) == 0)
+                x++;
+            if (IsLit(cell))
+                grid.Decorate(context, cell, start, x - start, grid.InkColor(context, cell), limit);
+        }
+
+        bool IsLit(in EngineCell cell) => lit || (cell.Style & EngineStyle.Blink) == 0;
+        static bool IsShown(in EngineCell cell) => !cell.IsImagePlaceholder && (cell.Style & EngineStyle.Invisible) == 0;
     }
+
+    private const EngineStyle Lines = EngineStyle.Overline | EngineStyle.Strikethrough;
 
     // RTL clusters may run backwards within a draw, never across its ink boundary.
     private static bool SameInk(in EngineCell a, in EngineCell b) => !b.IsImagePlaceholder &&
-        !TerminalSymbols.Contains(b.Scalar) && a.Style == b.Style && a.Foreground == b.Foreground &&
-        a.ForegroundIndex == b.ForegroundIndex && a.Underline == b.Underline &&
+        !TerminalSymbols.Contains(b.Scalar) && a.Style == b.Style && SameColor(a, b);
+
+    private static bool SameColor(in EngineCell a, in EngineCell b) => ((a.Style ^ b.Style) & EngineStyle.Inverse) == 0 &&
+        a.Foreground == b.Foreground && a.ForegroundIndex == b.ForegroundIndex && a.Underline == b.Underline &&
         a.UnderlineColor == b.UnderlineColor && a.UnderlineIndex == b.UnderlineIndex &&
         ((a.Style & EngineStyle.Inverse) == 0 ||
          (a.Background == b.Background && a.BackgroundIndex == b.BackgroundIndex));

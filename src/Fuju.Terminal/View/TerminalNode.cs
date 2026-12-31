@@ -22,7 +22,7 @@ public static class TerminalUI
 }
 
 /// <summary>A focusable terminal viewport with independent selection and scrollback.</summary>
-public sealed partial class TerminalNode : Node
+public sealed partial class TerminalNode : Node, ICellRows
 {
     private static readonly Style s_style = new Style().TextStyle(ThemeTextStyles.Code)
         .Background(TerminalTheme.Background).Foreground(TerminalTheme.Foreground)
@@ -44,12 +44,15 @@ public sealed partial class TerminalNode : Node
     {
         ArgumentNullException.ThrowIfNull(session);
         Session = session;
-        _backgrounds = new(this, true);
-        _text = new(this, false);
+        var layers = new CellLayers(this, _grid);
+        _backgrounds = new(context => layers.PaintBackgrounds(context));
+        _text = new(this);
+        _symbols = new(context => layers.PaintSymbols(context, _lit));
         _overlay = new(this);
         AddChild(new ImagePlane(this, EngineLayer.BelowBackground));
         AddChild(_backgrounds);
         AddChild(new ImagePlane(this, EngineLayer.BelowText));
+        AddChild(_symbols);
         AddChild(_text);
         AddChild(new ImagePlane(this, EngineLayer.AboveText));
         AddChild(_overlay);
@@ -198,7 +201,6 @@ public sealed partial class TerminalNode : Node
     /// <inheritdoc/>
     protected override void OnMount()
     {
-        _backgrounds.SetCount(0);
         _text.SetCount(0);
         var inbox = new Inbox<bool>(_ => Refresh());
         _view = Session.TryAttach(() => inbox.Send(true));

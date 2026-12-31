@@ -45,7 +45,11 @@ public sealed partial class TerminalNode : IAnimator
         _overlay.InvalidatePaint();
         foreach (RowNode row in _text.Children)
             if (row.Blinks)
+            {
                 row.InvalidatePaint();
+                if (row.HasSymbols)
+                    _symbols.InvalidatePaint();
+            }
     }
 
     private void Schedule()
@@ -129,6 +133,8 @@ public sealed partial class TerminalNode : IAnimator
 
     private sealed class Overlay(TerminalNode owner) : Node
     {
+        private readonly PathBuilder _path = new();
+
         protected override void PaintContent(PaintContext context)
         {
             if (owner._view == null)
@@ -188,6 +194,9 @@ public sealed partial class TerminalNode : IAnimator
             if (a.Row > b.Row || (a.Row == b.Row && a.Column > b.Column))
                 (a, b) = (b, a);
             var frame = owner.Frame;
+            // One shape, so that the tint is even where rows meet.
+            _path.Clear();
+            float width = owner._grid.Width, height = owner._grid.Height;
             int last = Math.Min(b.Row - frame.Top, frame.Rows.Length - 1);
             for (int y = Math.Max(0, a.Row - frame.Top); y <= last; y++)
             {
@@ -196,8 +205,9 @@ public sealed partial class TerminalNode : IAnimator
                 var cells = frame.Rows[y].Cells;
                 if (left > 0 && left < cells.Length && cells[left].Width == EngineWidth.SpacerTail) left--;
                 if (right >= 0 && right + 1 < cells.Length && cells[right].Width == EngineWidth.Wide) right++;
-                context.FillRect(new Rect(left * owner._grid.Width, y * owner._grid.Height, (right - left + 1) * owner._grid.Width, owner._grid.Height), tint);
+                TerminalSymbols.AddRect(_path, left * width, y * height, (right + 1) * width, (y + 1) * height);
             }
+            context.FillPath(_path, default, 1, tint);
         }
     }
 }

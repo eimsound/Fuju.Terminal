@@ -25,7 +25,7 @@ namespace Fuju.Terminal;
 /// blanks.
 /// </para>
 /// </remarks>
-public sealed class TerminalRowsNode : Node
+public sealed class TerminalRowsNode : Node, ICellRows
 {
     private const int UnboundedColumns = 80;
     // The columns of the view measured last on this thread, for a view that is copied without being laid out.
@@ -36,6 +36,9 @@ public sealed class TerminalRowsNode : Node
     private readonly CellGrid _grid = new();
     private readonly Func<int, IReadOnlyList<TerminalRow>>? _layout;
     private readonly Participant _participant;
+    private readonly CellLayers _layers;
+    private readonly PaintPlane _symbols, _selection;
+    private readonly PathBuilder _path = new();
     private IReadOnlyList<TerminalRow> _rows = [];
     private int[] _starts = [], _ends = [];
     private int _columns = -1, _selectionStart, _selectionEnd;
@@ -67,6 +70,9 @@ public sealed class TerminalRowsNode : Node
     private TerminalRowsNode()
     {
         _participant = new(this);
+        _layers = new(this, _grid);
+        AddChild(_symbols = new(context => _layers.PaintSymbols(context, lit: true)));
+        AddChild(_selection = new(PaintSelection));
         this.Style(s_style).Clip().SelectionParticipant(_participant);
     }
 
@@ -95,12 +101,12 @@ public sealed class TerminalRowsNode : Node
             start += _ends[i];
         }
         _starts[rows.Count] = start;
-        while (Children.Length > rows.Count)
-            RemoveChildAt(Children.Length - 1);
-        while (Children.Length < rows.Count)
-            AddChild(new RowView(this, Children.Length).Clip());
-        foreach (RowView row in Children)
-            row.Dirty();
+        // The rows are between the symbols and the selection.
+        while (Children.Length - 2 > rows.Count)
+            RemoveChildAt(Children.Length - 2);
+        while (Children.Length - 2 < rows.Count)
+            InsertChild(Children.Length - 1, new RowView(this, Children.Length - 2).Clip());
+        Repaint();
         if (!measuring)
             InvalidateLayout();
         InvalidateSemantics();
@@ -160,16 +166,54 @@ public sealed class TerminalRowsNode : Node
         int widest = 0;
         foreach (var row in _rows)
             widest = Math.Max(widest, row.Columns);
-        int y = 0;
-        foreach (RowView child in Children)
+        if (reflow)
+            Repaint();
+        var size = new Size(widest * Width, _rows.Count * Height);
+        foreach (var child in Children)
         {
-            if (reflow)
-                child.Dirty();
-            child.Measure(pass, Constraints.Tight(new Size(_rows[child.Index].Columns * Width, Height)));
-            child.SetPosition(new(_origin.X, _origin.Y + y++ * Height));
+            bool isRow = child is RowView;
+            int row = isRow ? ((RowView)child).Index : 0;
+            child.Measure(pass, Constraints.Tight(isRow ? new Size(_rows[row].Columns * Width, Height) : size));
+            child.SetPosition(new(_origin.X, _origin.Y + row * Height));
         }
-        return constraints.Constrain(new Size(widest * Width, _rows.Count * Height));
+        return constraints.Constrain(size);
     }
+
+    int ICellRows.RowCount => _rows.Count;
+
+    ReadOnlySpan<EngineCell> ICellRows.Cells(int row) => _rows[row].Cells;
+
+    private void Repaint()
+    {
+        InvalidatePaint();
+        _symbols.InvalidatePaint();
+        _selection.InvalidatePaint();
+        foreach (var child in Children)
+            (child as RowView)?.Dirty();
+    }
+
+    /// <inheritdoc/>
+    protected override void PaintContent(PaintContext context)
+    {
+        _grid.Scale = context.Scale;
+        var saved = context.PushTransform(_origin.X, _origin.Y, 1, 0, 0);
+        _layers.PaintBackgrounds(context);
+        context.PopTransform(saved);
+    }
+
+    // One shape, so that the tint is even where rows meet.
+    private void PaintSelection(PaintContext context)
+    {
+        _path.Clear();
+        for (int row = 0; row < _rows.Count; row++)
+            if (Range(row, _selectionStart, _selectionEnd) is var (left, right) && right > left)
+                TerminalSymbols.AddRect(_path, left * Width, row * Height, right * Width, (row + 1) * Height);
+        context.FillPath(_path, default, 1, context.Theme.Get(TerminalTheme.Selection).WithAlpha(0.4f));
+    }
+
+    // The columns of a row inside a range of positions.
+    private (int Left, int Right) Range(int row, int start, int end) =>
+        (Math.Clamp(start - _starts[row], 0, _ends[row]), Math.Clamp(end - _starts[row], 0, _ends[row]));
 
     /// <inheritdoc/>
     protected override Node? HitTestChildren(float lx, float ly) => null;
@@ -221,11 +265,9 @@ public sealed class TerminalRowsNode : Node
     {
         if (start == _selectionStart && end == _selectionEnd)
             return;
-        foreach (RowView row in Children)
-            if (row.Selected(_selectionStart, _selectionEnd) != row.Selected(start, end))
-                row.InvalidatePaint();
         _selectionStart = start;
         _selectionEnd = end;
+        _selection.InvalidatePaint();
     }
 
     private void AppendText(int start, int end, SelectionContent content)
@@ -362,12 +404,10 @@ public sealed class TerminalRowsNode : Node
         public int GetRects(int start, int end, Span<Rect> rects)
         {
             int count = 0;
-            foreach (RowView row in owner.Children)
+            for (int row = 0; row < owner._rows.Count && count < rects.Length; row++)
             {
-                if (count == rects.Length)
-                    break;
-                if (row.Range(start, end) is var (left, right) && right > left)
-                    rects[count++] = new Rect(owner._origin.X + left * owner.Width, owner._origin.Y + row.Index * owner.Height,
+                if (owner.Range(row, start, end) is var (left, right) && right > left)
+                    rects[count++] = new Rect(owner._origin.X + left * owner.Width, owner._origin.Y + row * owner.Height,
                         (right - left) * owner.Width, owner.Height);
             }
             return count;
@@ -400,30 +440,15 @@ public sealed class TerminalRowsNode : Node
             InvalidatePaint();
         }
 
-        // The columns of this row inside a range of positions.
-        internal (int Left, int Right) Range(int start, int end)
-        {
-            int first = owner._starts[index], columns = owner._ends[index];
-            return (Math.Clamp(start - first, 0, columns), Math.Clamp(end - first, 0, columns));
-        }
-
-        internal bool Selected(int start, int end) => Range(start, end) is var (left, right) && right > left;
-
         protected override void PaintContent(PaintContext context)
         {
             var row = owner._rows[index];
-            var grid = owner._grid;
-            _line.PaintBackground(grid, context, row.Cells);
             if (_dirty)
             {
-                _line.Shape(grid, WindowHost!.TextSystem, row.Cells, row.Scalars);
+                _line.Shape(owner._grid, WindowHost!.TextSystem, row.Cells, row.Scalars);
                 _dirty = false;
             }
-            _line.PaintText(grid, context, row.Cells, true, Bounds.Width);
-            var (left, right) = Range(owner._selectionStart, owner._selectionEnd);
-            if (right > left)
-                context.FillRect(new Rect(left * grid.Width, 0, (right - left) * grid.Width, grid.Height),
-                    context.Theme.Get(TerminalTheme.Selection).WithAlpha(0.4f));
+            _line.PaintText(owner._grid, context, row.Cells, true, Bounds.Width);
         }
     }
 }
