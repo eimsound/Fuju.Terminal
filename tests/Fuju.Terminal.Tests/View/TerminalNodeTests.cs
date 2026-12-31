@@ -483,6 +483,28 @@ public sealed class TerminalNodeTests
     }
 
     [TestMethod]
+    public async Task AHostThatConfirmsAPasteFirstGivesItBackToTheTerminal()
+    {
+        var connection = new Connection();
+        await using var session = new TerminalSession(connection, FixedGrid());
+        PasteEventArgs? asked = null;
+        using var ui = UITest.Mount(() => TerminalUI.Terminal(session).OnPaste(e =>
+        {
+            asked = e;
+            e.Handled = true;
+        }).TestId("terminal"));
+        ui.Focus("terminal");
+        ui.Platform.TestClipboard.Text = "paste";
+        ui.Press('v', KeyModifiers.Control | KeyModifiers.Shift);
+        ui.Await(session.SendTextAsync("1"));
+        Assert.AreEqual("1", connection.Input);
+        Assert.IsTrue(asked!.Continue());
+        ui.RunUntilIdle();
+        ui.Await(session.SendTextAsync("2"));
+        Assert.AreEqual("1paste2", connection.Input);
+    }
+
+    [TestMethod]
     public async Task MouseReportingUsesSessionPixelsAndModifiedLinksRequireHostConfirmation()
     {
         var connection = new Connection();

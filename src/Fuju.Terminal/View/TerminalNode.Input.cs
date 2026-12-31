@@ -156,8 +156,7 @@ public sealed partial class TerminalNode : ITextInputTarget
         if ((mods == command && key.EqualsIgnoringCase('v')) ||
             (mods == KeyModifiers.Shift && key.Named == NamedKey.Insert))
         {
-            Observe(PasteAsync());
-            return true;
+            return this.RequestPaste(Paste);
         }
         if (mods == command && key.EqualsIgnoringCase('a'))
         {
@@ -301,6 +300,12 @@ public sealed partial class TerminalNode : ITextInputTarget
         _overlay.InvalidatePaint();
     }
 
+    private bool Paste()
+    {
+        Observe(PasteAsync());
+        return true;
+    }
+
     bool ITextInputTarget.OnTextCommand(TextCommand command, bool extendSelection)
     {
         if (_view == null)
@@ -308,7 +313,7 @@ public sealed partial class TerminalNode : ITextInputTarget
         switch (command)
         {
             case TextCommand.Copy: Observe(CopyAsync()); return true;
-            case TextCommand.Paste: Observe(PasteAsync()); return true;
+            case TextCommand.Paste: return Paste();
             case TextCommand.SelectAll: SelectAll(); return true;
             default: return false;
         }

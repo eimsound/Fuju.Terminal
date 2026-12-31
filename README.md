@@ -287,7 +287,8 @@ processes are needed. The application decides which sessions to show in tabs, pa
 - User copy and paste are separate from program clipboard requests. Program reads require an explicit
   `SetClipboardReadSnapshot` value for each read. Revoke an unused value with null. To handle program writes, opt into
   `AllowClipboardWrite` and consume `ReadClipboardWritesAsync`. The host decides whether to apply them.
-  Use `ReserveKey` to leave paste shortcuts to the host if it needs to confirm a paste first.
+  A host that confirms a paste first handles it with `.OnPaste(...)` on the terminal, sets `Handled` and calls
+  `Continue()` once the user agrees.
 
 ## Build
 
