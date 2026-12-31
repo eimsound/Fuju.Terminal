@@ -92,4 +92,13 @@ public sealed class CellLayersTests
         for (int x = 1; x <= (int)(2 * CellWidth * Scale) + 1; x++)
             Assert.IsLessThanOrEqualTo(4, Pixel.Distance(image[1, 12], image[x, 12]), $"{image[x, 12]} at {x}");
     }
+
+    [TestMethod]
+    public void AnEdgeStaysEvenWhereTheColourGoesOnUnderTheNextRow()
+    {
+        var image = Paint(OnRed + "  \n" + OnGreen + "  ", rows: false, 2);
+        int edge = (int)(2 * CellWidth * Scale); // A pixel the red covers half of.
+        for (int y = 2; y < (int)(CellHeight * Scale); y++)
+            Assert.AreEqual(image[edge, 1], image[edge, y], $"at {y}");
+    }
 }

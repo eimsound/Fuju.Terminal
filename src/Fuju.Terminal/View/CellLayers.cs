@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Fuju.Graphics;
 
@@ -27,11 +28,14 @@ internal sealed class PaintPlane(Action<PaintContext> paint) : Node
 /// shape in an opaque colour that is painted later covers its part of the shared pixel whatever is there, so the one
 /// painted before goes a pixel further under it.
 /// </remarks>
+[SkipLocalsInit] // The parts of a character are written before they are read.
 internal sealed class CellLayers(ICellRows rows, CellGrid grid)
 {
     private readonly PathBuilder _path = new();
     private readonly List<Shape> _shapes = []; // In reading order.
     private readonly List<int> _firstOfRow = [];
+    private readonly List<int> _cellsBefore = []; // For each row, the number of cells in the rows above it.
+    private readonly List<int> _nextShape = []; // For each cell, the first shape that ends after it.
     private readonly List<(float From, float To)> _joints = [];
 
     // A character, or a run of background. The shapes of one group touch and share a colour, and are painted together.
@@ -43,6 +47,11 @@ internal sealed class CellLayers(ICellRows rows, CellGrid grid)
         internal int Group, Next, Last; // The group's first shape, the one after this, and in the first one the last.
     }
 
+    // Rectangles of the path being made that may still go on: two for the row, and two for every column.
+    private readonly TerminalSymbols.Part[] _across = new TerminalSymbols.Part[2];
+    private TerminalSymbols.Part[] _down = [];
+    private int _firstDown = int.MaxValue, _lastDown = -1; // The columns with one.
+
     private enum Side { Left, Right, Top, Bottom }
 
     private Span<Shape> Shapes => CollectionsMarshal.AsSpan(_shapes);
@@ -53,16 +62,17 @@ internal sealed class CellLayers(ICellRows rows, CellGrid grid)
         for (int y = 0; y < rows.RowCount; y++)
         {
             var cells = rows.Cells(y);
-            _firstOfRow.Add(_shapes.Count);
-            for (int x = 0; x < cells.Length;)
+            BeginRow(cells.Length);
+            int start = 0;
+            Color color = default;
+            for (int x = 0; x <= cells.Length; x++)
             {
-                int start = x++;
-                Color color = Background(context, cells[start]);
-                if (color.A <= 0)
+                Color next = x < cells.Length ? Background(context, cells[x]) : default;
+                if (next == color)
                     continue;
-                while (x < cells.Length && Background(context, cells[x]) == color)
-                    x++;
-                Add(new() { Color = color, Row = y, Start = start, End = x });
+                if (color.A > 0)
+                    Add(new() { Color = color, Row = y, Start = start, End = x });
+                (start, color) = (x, next);
             }
         }
         PaintShapes(context);
@@ -75,7 +85,7 @@ internal sealed class CellLayers(ICellRows rows, CellGrid grid)
         for (int y = 0; y < rows.RowCount; y++)
         {
             var cells = rows.Cells(y);
-            _firstOfRow.Add(_shapes.Count);
+            BeginRow(cells.Length);
             for (int x = 0; x < cells.Length; x++)
             {
                 ref readonly var cell = ref cells[x];
@@ -101,6 +111,13 @@ internal sealed class CellLayers(ICellRows rows, CellGrid grid)
     private static bool IsSymbol(in EngineCell cell) =>
         TerminalSymbols.Contains(cell.Scalar) && (cell.Style & EngineStyle.Invisible) == 0;
 
+    // Whether a symbol covers what is behind it at all times.
+    private bool IsOpaque(PaintContext context, in EngineCell cell) =>
+        (cell.Style & (EngineStyle.Blink | EngineStyle.Invisible)) == 0 && SymbolColor(context, cell).A >= 1;
+
+    // Whether it is a block from the left of the cell to its right.
+    private static bool IsWide(uint scalar) => scalar is >= 0x2580 and <= 0x2588;
+
     private Color SymbolColor(PaintContext context, in EngineCell cell)
     {
         Color color = grid.InkColor(context, cell);
@@ -111,6 +128,28 @@ internal sealed class CellLayers(ICellRows rows, CellGrid grid)
     {
         _shapes.Clear();
         _firstOfRow.Clear();
+        _cellsBefore.Clear();
+        _nextShape.Clear();
+        _cells = 0;
+    }
+
+    private int _cells; // In the rows begun so far.
+
+    private void BeginRow(int cells)
+    {
+        _firstOfRow.Add(_shapes.Count);
+        _cellsBefore.Add(_cells);
+        _cells += cells;
+    }
+
+    // Every cell up to this one that has no next shape yet has this.
+    private void SetNextShape(int cells, int index)
+    {
+        int start = _nextShape.Count;
+        if (cells <= start)
+            return;
+        CollectionsMarshal.SetCount(_nextShape, cells);
+        CollectionsMarshal.AsSpan(_nextShape)[start..].Fill(index);
     }
 
     private void Add(Shape shape)
@@ -118,6 +157,7 @@ internal sealed class CellLayers(ICellRows rows, CellGrid grid)
         int index = _shapes.Count;
         shape.Group = index;
         _shapes.Add(shape);
+        SetNextShape(_cellsBefore[shape.Row] + shape.End, index);
         if (index > _firstOfRow[^1])
             Connect(index - 1, index);
         if (shape.Row > 0)
@@ -128,16 +168,11 @@ internal sealed class CellLayers(ICellRows rows, CellGrid grid)
     // The first shape of a row that ends at a column or after it.
     private int FirstEndingFrom(int row, int column)
     {
-        int low = _firstOfRow[row], high = row + 1 < _firstOfRow.Count ? _firstOfRow[row + 1] : _shapes.Count;
-        while (low < high)
-        {
-            int middle = (low + high) / 2;
-            if (_shapes[middle].End < column)
-                low = middle + 1;
-            else
-                high = middle;
-        }
-        return low;
+        if (column == 0)
+            return _firstOfRow[row];
+        int cell = _cellsBefore[row] + column - 1;
+        bool isLast = row + 1 == _firstOfRow.Count;
+        return cell < (isLast ? _cells : _cellsBefore[row + 1]) ? _nextShape[cell] : isLast ? _shapes.Count : _firstOfRow[row + 1];
     }
 
     private void Connect(int a, int b)
@@ -158,6 +193,7 @@ internal sealed class CellLayers(ICellRows rows, CellGrid grid)
 
     private void PaintShapes(PaintContext context)
     {
+        SetNextShape(_cells, _shapes.Count);
         var shapes = Shapes;
         for (int i = 0; i < shapes.Length; i++)
         {
@@ -200,17 +236,89 @@ internal sealed class CellLayers(ICellRows rows, CellGrid grid)
                 TerminalSymbols.AddPowerline(_path, grid, shape.Scalar, left, top);
             foreach (ref readonly var part in parts[..GetParts(shape, parts)])
             {
-                if (!isOutline)
-                    TerminalSymbols.AddRect(_path, part.Left, part.Top, part.Right, part.Bottom);
+                // What has no area, the straight end of an outline, is a rectangle only where it goes on.
+                var whole = part;
                 for (var side = Side.Left; side <= Side.Bottom; side++)
                 {
                     FindJoints(context, shapes, i, part, side);
-                    foreach (var (from, to) in _joints)
-                        AddRect(Beyond(part, side, from, to, inside: 0));
+                    if (!TryExtend(shapes, i, ref whole, part, side))
+                        foreach (var (from, to) in _joints)
+                            AddRect(Beyond(part, side, from, to, inside: 0));
                 }
+                if (TerminalSymbols.IsBraille(shape.Scalar))
+                    AddRect(whole);
+                else
+                    Join(whole, shape.Start);
             }
         }
+        foreach (ref var part in _across.AsSpan())
+            Finish(ref part);
+        for (int column = _firstDown; column <= _lastDown; column++)
+            foreach (ref var part in _down.AsSpan(2 * column, 2))
+                Finish(ref part);
+        (_firstDown, _lastDown) = (int.MaxValue, -1);
         context.FillPath(_path, default, 1, head.Color);
+    }
+
+    // Adds a rectangle to the path, as one with those it goes on from: a line along many cells is one rectangle.
+    private void Join(in TerminalSymbols.Part part, int column)
+    {
+        bool isAcross = part.Right - part.Left >= part.Bottom - part.Top;
+        if (!isAcross)
+        {
+            (_firstDown, _lastDown) = (Math.Min(_firstDown, column), Math.Max(_lastDown, column));
+            if (_down.Length < 2 * column + 2)
+                Array.Resize(ref _down, Math.Max(2 * column + 2, 2 * _down.Length));
+        }
+        var open = isAcross ? _across.AsSpan() : _down.AsSpan(2 * column, 2);
+        foreach (ref var other in open)
+        {
+            bool goesOn = isAcross
+                ? other.Top == part.Top && other.Bottom == part.Bottom && other.Left <= part.Left && other.Right >= part.Left
+                : other.Left == part.Left && other.Right == part.Right && other.Top <= part.Top && other.Bottom >= part.Top;
+            if (!goesOn)
+                continue;
+            other = new(other.Left, other.Top, MathF.Max(other.Right, part.Right), MathF.Max(other.Bottom, part.Bottom));
+            return;
+        }
+        Finish(ref open[0]);
+        (open[0], open[1]) = (open[1], part);
+    }
+
+    private void Finish(ref TerminalSymbols.Part part)
+    {
+        if (part.Right > part.Left && part.Bottom > part.Top)
+            AddRect(part);
+        part = default;
+    }
+
+    // Makes a part that goes on along all of a side a device pixel longer there. Both across and down fills a pixel
+    // beyond a corner as well, so a background only does so where the one beyond the corner covers that pixel.
+    private bool TryExtend(Span<Shape> shapes, int index, ref TerminalSymbols.Part whole, in TerminalSymbols.Part part, Side side)
+    {
+        bool isSide = side is Side.Left or Side.Right;
+        if (_joints.Count != 1 || _joints[0] != (isSide ? (part.Top, part.Bottom) : (part.Left, part.Right)))
+            return false;
+        bool isAcross = whole.Left != part.Left || whole.Right != part.Right, isDown = whole.Top != part.Top || whole.Bottom != part.Bottom;
+        if (isSide ? isDown : isAcross)
+        {
+            ref readonly var shape = ref shapes[index];
+            if (side != Side.Bottom || whole.Left != part.Left || shape.Scalar != 0)
+                return false;
+            int beyond = FirstEndingFrom(shape.Row + 1, shape.End + 1);
+            if (beyond >= shapes.Length || shapes[beyond].Row != shape.Row + 1 || shapes[beyond].Start > shape.End ||
+                shapes[beyond].Group <= shape.Group || shapes[beyond].Color.A < 1)
+                return false;
+        }
+        float past = 1 / grid.Scale;
+        whole = side switch
+        {
+            Side.Left => whole with { Left = part.Left - past },
+            Side.Right => whole with { Right = part.Right + past },
+            Side.Top => whole with { Top = part.Top - past },
+            _ => whole with { Bottom = part.Bottom + past }
+        };
+        return true;
     }
 
     // Shapes of rectangles that do not overlap: a block of background, or a character on its own.
@@ -228,32 +336,30 @@ internal sealed class CellLayers(ICellRows rows, CellGrid grid)
             {
                 GetParts(shapes[i], parts);
                 for (var side = Side.Left; side <= Side.Bottom; side++)
-                    FillJoints(shapes, i, parts[0], side);
+                {
+                    FindJoints(context, shapes, i, parts[0], side);
+                    FillJoints(parts[0], side);
+                }
             }
             return;
         }
 
         foreach (ref readonly var part in parts[..GetParts(head, parts)])
         {
-            float left = part.Left, right = part.Right;
-            if (FillJoints(shapes, first, part, Side.Left, extend: true))
-                left -= past;
-            if (FillJoints(shapes, first, part, Side.Right, extend: true))
-                right += past;
-            Fill(new(left, part.Top, right, part.Bottom));
-            FillJoints(shapes, first, part, Side.Top);
-            FillJoints(shapes, first, part, Side.Bottom);
+            var whole = part;
+            for (var side = Side.Left; side <= Side.Bottom; side++)
+            {
+                FindJoints(context, shapes, first, part, side);
+                if (!TryExtend(shapes, first, ref whole, part, side))
+                    FillJoints(part, side);
+            }
+            Fill(whole);
         }
 
-        // Returns whether the part goes on along all of a side and is to be painted so by the caller.
-        bool FillJoints(Span<Shape> shapes, int index, in TerminalSymbols.Part part, Side side, bool extend = false)
+        void FillJoints(in TerminalSymbols.Part part, Side side)
         {
-            FindJoints(context, shapes, index, part, side);
-            if (extend && _joints.Count == 1 && _joints[0] == (part.Top, part.Bottom))
-                return true;
             foreach (var (from, to) in _joints)
                 Fill(Beyond(part, side, from, to, past));
-            return false;
         }
 
         void Fill(in TerminalSymbols.Part area) => context.FillRect(
@@ -323,12 +429,19 @@ internal sealed class CellLayers(ICellRows rows, CellGrid grid)
         var cells = rows.Cells(row);
         if (shape.Scalar == 0)
         {
-            // Every character is painted after every background. A single cell may be covered already.
+            // Every character is painted after every background. A single cell may be covered already, and where the same
+            // block is in both cells the two cover what they share.
             for (int x = Math.Max(0, start); x < Math.Min(end, cells.Length) && (_joints.Count == 0 || end - start > 1); x++)
             {
                 ref readonly var cell = ref cells[x];
-                if (IsSymbol(cell) && (cell.Style & EngineStyle.Blink) == 0 && SymbolColor(context, cell).A >= 1)
-                    AddJoints(new() { Row = row, Start = x, End = x + 1, Scalar = cell.Scalar }, parts);
+                if (!IsSymbol(cell) || (isAcross && IsWide(cell.Scalar) &&
+                    cells[side == Side.Left ? shape.Start : shape.End - 1] is var own && own.Scalar == cell.Scalar &&
+                    IsOpaque(context, own) && IsOpaque(context, cell)))
+                    continue;
+                int joints = _joints.Count;
+                AddJoints(new() { Row = row, Start = x, End = x + 1, Scalar = cell.Scalar }, parts);
+                if (_joints.Count > joints && !IsOpaque(context, cell))
+                    CollectionsMarshal.SetCount(_joints, joints);
             }
         }
         else if (isClear && (uint)start < (uint)cells.Length && Background(context, cells[start]) == shape.Color)

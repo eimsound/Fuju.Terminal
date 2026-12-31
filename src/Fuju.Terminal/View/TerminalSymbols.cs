@@ -9,9 +9,9 @@ internal static class TerminalSymbols
     internal const int MaxParts = 8;
 
     // A filled part of a cell. Its edges are the cell's own values where it reaches them.
-    internal readonly struct Part(float left, float top, float right, float bottom)
+    internal struct Part(float left, float top, float right, float bottom)
     {
-        internal readonly float Left = left, Top = top, Right = right, Bottom = bottom;
+        internal float Left = left, Top = top, Right = right, Bottom = bottom;
     }
 
     internal static bool Contains(uint scalar) => scalar is >= 0x2500 and <= 0x259F or
