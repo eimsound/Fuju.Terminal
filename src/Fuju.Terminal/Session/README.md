@@ -31,7 +31,8 @@ send or clipboard snapshot accepts up to 1 MiB of UTF-8. Cancellation can leave 
 processed. A transport with `ReportsProcessExit` publishes status independently of EOF.
 The session drains trailing data until EOF or 150 ms of inactivity after exit. Await
 `Completion` before reading the final grid. Resizes can run concurrently with writes.
-Focus changes update local state immediately and coalesce while the writer is busy.
+Focus changes update local state immediately. While the writer is busy, consecutive reports coalesce,
+and each report keeps its place among the input and replies around it.
 
 Only `StartLocal` enables queries by default. With `AllowQueries`, the engine's replies enter the
 same ordered writer as user input. Replies are limited to 2 MiB per feed chunk. When

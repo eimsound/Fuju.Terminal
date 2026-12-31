@@ -23,10 +23,12 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     private const int OutputSlots = 8;
     private readonly SemaphoreSlim _inputs = new(OutputSlots, OutputSlots);
     private int _pendingReplies;
-    // One reserved notification holds the latest focus state while the peer stalls.
-    private static readonly Output FocusNotice = new([]);
+    // The newest focus report that the writer has not taken. A newer one takes its place
+    // unless input or a reply was queued behind it, which must not see a later focus state.
+    // Every report but the last thus has another output behind it, which bounds the queue.
     private Output? _pendingFocus;
-    private readonly Channel<Output> _output = Channel.CreateBounded<Output>(new BoundedChannelOptions(2 * OutputSlots + 1)
+    private bool _focusIsLast;
+    private readonly Channel<Output> _output = Channel.CreateBounded<Output>(new BoundedChannelOptions(4 * OutputSlots + 1)
     {
         SingleReader = true, SingleWriter = true
     });
@@ -72,7 +74,15 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         }
     }
 
-    private sealed record Output(byte[]? Data, Size Size = default, Job? Job = null);
+    private sealed class Output(byte[]? data, Size size = default)
+    {
+        internal readonly Size Size = size;
+
+        // Those of a focus report change under the gate until the writer takes it.
+        internal byte[]? Data = data;
+        internal Job? Job;
+        internal bool IsFocus;
+    }
 
     /// <summary>Create a feed-only terminal.</summary>
     public TerminalSession(TerminalSessionOptions? options = null) : this(null, options) { }
@@ -168,7 +178,7 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
         if (_replies.WrittenCount != 0 && Volatile.Read(ref _pendingReplies) < OutputSlots)
         {
             Interlocked.Increment(ref _pendingReplies);
-            _output.Writer.TryWrite(new(_replies.WrittenSpan.ToArray()));
+            Enqueue(new(_replies.WrittenSpan.ToArray()));
         }
         if (_replies.Capacity > 65536)
             _replies = new();
@@ -267,8 +277,9 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
                     output = job.Run!();
                     Publish();
                 }
-                if (output is { Data: null, Size: var size })
+                if (output is { Data: null })
                 {
+                    var size = output.Size;
                     // Resize is transport control, independent of the ordered byte stream.
                     using var pending = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, job.Token);
                     ThrowIfStopping();
@@ -280,26 +291,12 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
                 }
                 else if (!reserved && output is { Data: not null })
                 {
-                    // Commit local focus even while a paste blocks the writer.
-                    // Superseded reports need no write. The final caller still
-                    // observes any error from delivering its focus sequence.
-                    lock (_gate)
-                    {
-                        if (_pendingFocus == null && output.Data.Length == 0)
-                            job.Done.TrySetResult();
-                        else
-                        {
-                            if (_pendingFocus == null && !_output.Writer.TryWrite(FocusNotice))
-                                throw new InvalidOperationException("Missing focus notification slot.");
-                            _pendingFocus?.Job?.Done.TrySetResult();
-                            _pendingFocus = output with { Job = job };
-                        }
-                    }
+                    ReportFocus(output, job);
                 }
                 else if (output is { Data.Length: not 0 })
                 {
-                    if (!_output.Writer.TryWrite(output with { Job = job }))
-                        throw new InvalidOperationException("Missing terminal output reservation.");
+                    output.Job = job;
+                    Enqueue(output);
                     reserved = false;
                 }
                 else
@@ -316,6 +313,45 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
                 await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         }
         _output.Writer.TryComplete();
+    }
+
+    private void Enqueue(Output output)
+    {
+        lock (_gate)
+        {
+            if (!_output.Writer.TryWrite(output))
+                throw new InvalidOperationException("Missing terminal output reservation.");
+            _focusIsLast = output.IsFocus;
+        }
+    }
+
+    // Commit local focus even while a paste blocks the writer. Only the final caller
+    // waits for its report and observes any error from delivering it.
+    private void ReportFocus(Output output, Job job)
+    {
+        lock (_gate)
+        {
+            if (_pendingFocus is { } earlier)
+            {
+                earlier.Job?.Done.TrySetResult();
+                earlier.Job = null;
+                if (_focusIsLast)
+                {
+                    earlier.Data = output.Data;
+                    earlier.Job = job;
+                    return;
+                }
+            }
+            if (output.Data!.Length == 0)
+            {
+                job.Done.TrySetResult();
+                return;
+            }
+            output.Job = job;
+            output.IsFocus = true;
+            Enqueue(output);
+            _pendingFocus = output;
+        }
     }
 
     // A borrowed stream can ignore cancellation or report a late I/O
@@ -346,15 +382,16 @@ public sealed partial class TerminalSession : Observable, IDisposable, IAsyncDis
     {
         await foreach (var output in _output.Reader.ReadAllAsync().ConfigureAwait(false))
         {
-            var job = output.Job;
-            var data = output.Data;
-            if (ReferenceEquals(output, FocusNotice))
+            Job? job = output.Job;
+            byte[]? data = output.Data;
+            if (output.IsFocus)
             {
                 lock (_gate)
                 {
-                    data = _pendingFocus!.Data;
-                    job = _pendingFocus.Job;
-                    _pendingFocus = null;
+                    data = output.Data;
+                    job = output.Job;
+                    if (_pendingFocus == output)
+                        _pendingFocus = null;
                 }
             }
             else if (job == null)

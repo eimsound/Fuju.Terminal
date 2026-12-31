@@ -283,6 +283,33 @@ public sealed class TerminalSessionTests
     }
 
     [TestMethod]
+    public async Task FocusReportsKeepTheirPlaceAmongKeysWhileTheWriterIsBusy()
+    {
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new Connection { Hold = hold.Task };
+        await using var session = new TerminalSession(connection);
+        using var view = session.Attach(() => { });
+        await session.FeedAsync("\e[?1004h");
+        List<Task> writes = [session.SendTextAsync("x")];
+        await connection.Started.Task.WaitAsync(Timeout);
+        for (int i = 0; i < 3; i++)
+        {
+            // Reports with nothing between them need only the last one.
+            writes.Add(view.SetFocusAsync(true));
+            writes.Add(session.SendTextAsync("a"));
+            writes.Add(view.SetFocusAsync(false));
+            writes.Add(view.SetFocusAsync(true));
+            writes.Add(view.SetFocusAsync(false));
+            writes.Add(session.SendTextAsync("b"));
+        }
+        // The executor has run everything before this.
+        await session.ResizeAsync(100, 30).WaitAsync(Timeout);
+        hold.SetResult();
+        await Task.WhenAll(writes).WaitAsync(Timeout);
+        Assert.AreEqual("x" + string.Concat(Enumerable.Repeat("\e[Ia\e[Ob", 3)), connection.Input.ToString());
+    }
+
+    [TestMethod]
     public async Task SlowWritesLeaveRoomForEchoAndShutdownCancelsTheBacklog()
     {
         var connection = new Connection { Block = true };
@@ -698,6 +725,7 @@ public sealed class TerminalSessionTests
         internal readonly TaskCompletionSource Echo = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Resizing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _reads;
+        internal Task Hold = Task.CompletedTask;
         internal bool Block, BlockResize, FailFirstResize;
         internal int ResizeAttempts;
         internal int Disposals;
@@ -723,6 +751,7 @@ public sealed class TerminalSessionTests
             Started.TrySetResult();
             if (Block)
                 await Task.Delay(-1, cancellationToken);
+            await Hold.WaitAsync(cancellationToken);
             Input.Append(Encoding.UTF8.GetString(buffer.Span));
         }
 
