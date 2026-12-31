@@ -520,11 +520,22 @@ public sealed class TerminalNodeTests
         using var ui = UITest.Mount(() => TerminalUI.Terminal(session)
             .CursorShape(TerminalCursorShape.Block, true).TestId("terminal"));
         ui.Focus("terminal");
-        Allocations.AssertNone(12, i =>
+
+        // The session answers the mount and the focus from its own thread, a few times in all, and an answer can arrive
+        // during a measurement. A frame that allocates does so in every one.
+        AllocationMeasurement measured;
+        int attempts = 0;
+        do
         {
-            ui.Window.Move(new(5 + i, 10));
-            ui.AdvanceTime(TimeSpan.FromMilliseconds(550));
-        });
+            ui.Await(session.FeedAsync(""));
+            measured = Allocations.Measure(12, i =>
+            {
+                ui.Window.Move(new(5 + i, 10));
+                ui.AdvanceTime(TimeSpan.FromMilliseconds(550));
+            });
+        }
+        while (measured.Bytes != 0 && ++attempts < 8);
+        Assert.AreEqual(0, measured.Bytes, measured.ToString());
     }
 
     [TestMethod]
