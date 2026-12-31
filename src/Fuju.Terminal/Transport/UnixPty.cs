@@ -255,10 +255,28 @@ internal sealed class UnixPty : PtyBackend
         // Ours: let an interactive shell flush history and notify its jobs,
         // but bound shutdown even if a foreground program ignores SIGHUP.
         if (!ExitCode.IsCompleted)
-            await Task.WhenAny(ExitCode, Task.Delay(250)).ConfigureAwait(false);
+        {
+            using var grace = new CancellationTokenSource(250);
+            var drain = Task.Run(() => DrainAsync(grace.Token));
+            await ((Task)ExitCode).WaitAsync(grace.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await grace.CancelAsync().ConfigureAwait(false);
+            await drain.ConfigureAwait(false);
+        }
         Stop();
         await _poll.ConfigureAwait(false);
         EngineNative.PtyClose(_master, _wakeRead, _wakeWrite);
+    }
+
+    // A child blocks when it writes more than the terminal holds. On macOS it cannot even
+    // exit, or be killed, until its last output is read or the master closes.
+    private async Task DrainAsync(CancellationToken token)
+    {
+        byte[] buffer = new byte[4096];
+        try
+        {
+            while (await ReadAsync(buffer, token).ConfigureAwait(false) != 0) { }
+        }
+        catch (Exception e) when (e is OperationCanceledException or IOException or Win32Exception) { }
     }
 
     private static PtySize Dimensions(int cols, int rows, int width, int height) => new()

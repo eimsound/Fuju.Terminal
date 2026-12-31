@@ -35,9 +35,10 @@ public sealed class LocalPtyTests
         await using var terminal = LocalPty.Start(new()
         {
             FileName = "/bin/sh",
-            Arguments = ["-c", "trap 'exit 42' HUP; echo ready; while :; do read line; done"]
+            Arguments = ["-c", "trap 'head -c 65536 /dev/zero; exit 42' HUP; echo ready; while :; do read line; done"]
         });
         await new Output(terminal, timeout.Token).UntilAsync("ready");
+        // Nobody reads what the shell still writes.
         await terminal.DisposeAsync().AsTask().WaitAsync(timeout.Token);
         Assert.AreEqual(42, await terminal.ExitCode);
     }
